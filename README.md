@@ -95,7 +95,8 @@ CPU instructions per call, the lowest of each language's versions that passed:
 - Two runs per language with one model, on small and clear specs. All six passed, so correctness didn't separate them,
   and small gaps in tokens or minutes mean little.
 - Soro is ten days old, with one author, no release, no audit and no license for the project as a whole.
-  [An open pull request](https://github.com/tomerweller/sorolang/pull/304) lists 25 security findings; its fixes aren't in the version tested here.
+  [An open pull request](https://github.com/tomerweller/sorolang/pull/304) lists 25 security findings. It says 6 are Soro's own, none rated
+  critical or high, and most of the rest came with the Rust projects it ported. Its fixes aren't in the version tested here.
 - Blood is MIT-licensed. It calls itself early pre-alpha, and says its ownership checker "still accepts some unsafe programs".
   Version 0.0.20, which fixes memory-safety bugs in that checker, came out as this was finished and wasn't tested.
 
