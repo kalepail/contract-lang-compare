@@ -1,0 +1,52 @@
+/// The wasm boundary: decode the arguments, wire the real host, turn a failure into an error value.
+namespace escrow
+
+priv fn arg<T: soroban.Stored>(raw: u64) -> T { T.from_val(soroban.Val.from_raw(raw)) }
+
+priv fn failed(e: Error) -> u64 { soroban.Val.from_error(e.code()).to_raw() }
+
+priv fn done(r: Result<(), Error>) -> u64 {
+    match r { .Ok(_) => soroban.Val.unit().to_raw(), .Err(e) => failed(e) }
+}
+
+@export("__constructor")
+pub fn export_constructor(token: u64, arbiter: u64) -> u64 {
+    provide { soroban.Change } { init(arg(token), arg(arbiter)) }
+    soroban.Val.unit().to_raw()
+}
+
+/// `spec.json` renames this to `open`, a name that Blood's runtime uses itself.
+@export("open_escrow")
+pub fn export_open(buyer: u64, seller: u64, amount: u64, deadline: u64) -> u64 {
+    provide { soroban.Change } {
+        match (try open(arg(buyer), arg(seller), arg(amount), arg(deadline))) {
+            .Ok(id) => id.to_val().to_raw()
+            .Err(e) => failed(e)
+        }
+    }
+}
+
+@export("release")
+pub fn export_release(id: u64) -> u64 {
+    provide { soroban.Change } { done(try release(arg(id))) }
+}
+
+@export("refund")
+pub fn export_refund(id: u64) -> u64 {
+    provide { soroban.Change } { done(try refund(arg(id))) }
+}
+
+@export("resolve")
+pub fn export_resolve(id: u64, to_seller: u64) -> u64 {
+    provide { soroban.Change } { done(try resolve(arg(id), arg(to_seller))) }
+}
+
+@export("get")
+pub fn export_get(id: u64) -> u64 {
+    provide { soroban.View } {
+        match (try get(arg(id))) {
+            .Ok(escrow) => escrow.to_val().to_raw()
+            .Err(e) => failed(e)
+        }
+    }
+}

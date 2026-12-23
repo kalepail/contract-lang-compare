@@ -1,0 +1,43 @@
+/// Numbers left in the host's encoding, for contracts that only compare and pass them on. Turning
+/// one into words and back would cost host calls, and an import for each kind of call.
+///
+/// Small values usually travel inside the `Val`, but the host also accepts them as objects, so
+/// nothing here assumes that an object is large.
+namespace soroban
+
+@derive(Copy)
+pub struct U64Val { priv val: Val }
+@derive(Copy)
+pub struct I128Val { priv val: Val }
+
+pub fn U64Val.zero() -> U64Val { U64Val { val: Val { raw: TAG_U64_SMALL } } }
+
+/// Traps unless `v` is a u64.
+pub fn U64Val.decode(v: Val) -> U64Val {
+    assert v.tag() == TAG_U64_SMALL || v.tag() == TAG_U64_OBJECT
+    U64Val { val: v }
+}
+pub fn U64Val.to_val(x: U64Val) -> Val { x.val }
+
+pub fn U64Val.less_than(a: U64Val, b: U64Val) -> bool needs { Ints } {
+    if a.val.tag() == TAG_U64_SMALL && b.val.tag() == TAG_U64_SMALL { a.val.raw < b.val.raw }
+    else { Ints.compare(a.val, b.val) < 0 }
+}
+
+/// `x + 1`, for counters that start at zero. Traps at 2^56, which counting won't reach.
+pub fn U64Val.next(x: U64Val) -> U64Val {
+    assert x.val.tag() == TAG_U64_SMALL
+    U64Val { val: Val { raw: x.val.raw + (1 << 8) } }
+}
+
+/// Traps unless `v` is an i128.
+pub fn I128Val.decode(v: Val) -> I128Val {
+    assert v.tag() == TAG_I128_SMALL || v.tag() == TAG_I128_OBJECT
+    I128Val { val: v }
+}
+pub fn I128Val.to_val(x: I128Val) -> Val { x.val }
+
+pub fn I128Val.is_positive(x: I128Val) -> bool needs { Ints } {
+    if x.val.tag() == TAG_I128_SMALL { i128_from_small(x.val).is_positive() }
+    else { Ints.compare(x.val, Val { raw: TAG_I128_SMALL }) > 0 }
+}

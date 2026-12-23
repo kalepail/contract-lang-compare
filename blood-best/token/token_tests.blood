@@ -1,0 +1,101 @@
+namespace token
+
+/// `x` as a caller sends it.
+priv fn sent(x: u64) -> soroban.Unchecked needs { soroban.Control } { soroban.Unchecked.fake(n(x)) }
+priv fn people() -> (soroban.Address<Admin>, soroban.Address<Holder>, soroban.Address<Holder>) needs { soroban.Control } {
+    (soroban.Address.fake(1), soroban.Address.fake(2), soroban.Address.fake(3))
+}
+priv fn has(who: soroban.Address<Holder>, x: u64) -> bool needs { soroban.View } {
+    soroban.I128.decode(balance(who).to_val()) == n(x)
+}
+
+priv fn n(x: u64) -> soroban.I128 { soroban.I128.from_u64(x) }
+
+test "mint then transfer moves the money and emits two events" {
+    provide { soroban.Memory } {
+        let (admin, ann, bob) = people()
+        init(admin)
+        admin.sign()
+        ann.sign()
+        mint(ann, sent(100))?
+        transfer(ann, bob, sent(30))?
+        assert has(ann, 70)
+        assert has(bob, 30)
+        assert soroban.Control.event_count() == 2
+    }
+}
+
+test "a transfer to yourself changes nothing" {
+    provide { soroban.Memory } {
+        let (admin, ann, _) = people()
+        init(admin)
+        admin.sign()
+        ann.sign()
+        mint(ann, sent(100))?
+        transfer(ann, ann, sent(40))?
+        assert has(ann, 100)
+    }
+}
+
+test "overdraft, negative amount and supply overflow are typed errors" {
+    provide { soroban.Memory } {
+        let (admin, ann, bob) = people()
+        init(admin)
+        admin.sign()
+        ann.sign()
+        mint(ann, sent(10))?
+        assert (try transfer(ann, bob, sent(11))) is .Err(.InsufficientBalance)
+        let minus_one = soroban.I128.zero().sub(n(1))?
+        assert (try transfer(ann, bob, soroban.Unchecked.fake(minus_one))) is .Err(.NegativeAmount)
+        let max = soroban.I128.from_bits(0x7fff_ffff_ffff_ffff, std.u64.MAX)
+        assert (try mint(ann, soroban.Unchecked.fake(max))) is .Err(.Overflow)
+        assert has(ann, 10)
+        assert has(bob, 0)
+    }
+}
+
+test "nobody mints or transfers without signing" {
+    provide { soroban.Memory, std.test.TrapChild } {
+        let (admin, ann, bob) = people()
+        init(admin)
+        ann.sign()
+        std.test.expect_trap(|| { let _ = try mint(ann, sent(1)) })
+        soroban.Control.unsign_all()
+        admin.sign()
+        std.test.expect_trap(|| { let _ = try transfer(ann, bob, sent(0)) })
+    }
+}
+
+/// Random mints and transfers, checked against plain u64 bookkeeping. `blood test token --seeds 0:100`
+/// runs more of them. `--fuzz` can't: it runs in Blood's VM, and the in-memory host needs native code.
+test "supply is conserved" (seed: u64) {
+    verify.property(seed: seed, trials: 40) { mut t =>
+        provide { soroban.Memory } {
+            let admin: soroban.Address<Admin> = soroban.Address.fake(9)
+            init(admin)
+            admin.sign()
+            let who: [soroban.Address<Holder>; 3] = [soroban.Address.fake(1), soroban.Address.fake(2), soroban.Address.fake(3)]
+            for i in 0..3 { who[i].sign() }
+            let held: Vec<u64> = [0, 0, 0]
+            let ok = true
+            for _step in 0..12 {
+                let (a, b) = (t.pick(3), t.pick(3))
+                let amount = t.uint_span(0, 1_000_000_000_000_000_000)
+                if t.pick(3) == 0 {
+                    if held[a] < 4_000_000_000_000_000_000 {
+                        if (try mint(who[a], sent(amount))) is .Ok(_) { held[a] += amount } else { ok = false }
+                    }
+                } else {
+                    let moved = (try transfer(who[a], who[b], sent(amount))) is .Ok(_)
+                    if moved != (held[a] >= amount) { ok = false }
+                    if moved {
+                        held[a] -= amount
+                        held[b] += amount
+                    }
+                }
+            }
+            for i in 0..3 { if !has(who[i], held[i]) { ok = false } }
+            ok
+        }
+    }
+}

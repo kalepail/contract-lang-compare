@@ -1,0 +1,85 @@
+/// Signed 128-bit integers, which Soroban uses for amounts and Blood doesn't have (`pkg/uint` is
+/// unsigned): two's complement, checked, with no wrapping operation to call by mistake.
+namespace soroban
+
+@derive(Copy, Eq, Show)
+pub struct I128 { priv hi: u64, priv lo: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Overflow {}
+
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+pub fn I128.zero() -> I128 { I128 { hi: 0, lo: 0 } }
+pub fn I128.from_u64(n: u64) -> I128 { I128 { hi: 0, lo: n } }
+/// `hi` holds the sign: this is the two's complement bit pattern.
+pub fn I128.from_bits(hi: u64, lo: u64) -> I128 { I128 { hi, lo } }
+pub fn I128.bits(x: I128) -> (u64, u64) { (x.hi, x.lo) }
+pub fn I128.is_negative(x: I128) -> bool { x.hi & SIGN != 0 }
+
+pub fn I128.is_positive(x: I128) -> bool { x.hi & SIGN == 0 && x.hi | x.lo != 0 }
+
+/// Signed order: flipping the sign bit turns it into unsigned order.
+pub fn I128.less_than(a: I128, b: I128) -> bool {
+    let (ah, bh) = (a.hi ^ SIGN, b.hi ^ SIGN)
+    if ah == bh { a.lo < b.lo } else { ah < bh }
+}
+
+pub fn I128.add(a: I128, b: I128) -> I128 fails { Overflow } {
+    let (lo, carry) = std.u64.carrying_add(a.lo, b.lo, false)
+    let (hi, _) = std.u64.carrying_add(a.hi, b.hi, carry)
+    // Overflow exactly when both inputs share a sign that the result lost.
+    if (a.hi ^ hi) & (b.hi ^ hi) & SIGN != 0 { fail Overflow {} }
+    I128 { hi, lo }
+}
+
+pub fn I128.sub(a: I128, b: I128) -> I128 fails { Overflow } {
+    let (lo, borrow) = std.u64.borrowing_sub(a.lo, b.lo, false)
+    let (hi, _) = std.u64.borrowing_sub(a.hi, b.hi, borrow)
+    if (a.hi ^ b.hi) & (a.hi ^ hi) & SIGN != 0 { fail Overflow {} }
+    I128 { hi, lo }
+}
+
+/// Traps on a negative `x` and on overflow.
+pub fn I128.times(x: I128, n: u32) -> I128 {
+    let low = x.lo.mul_wide(n.to_u64())
+    let hi = x.hi * n.to_u64() + low.hi
+    assert (x.hi | hi) & SIGN == 0
+    I128 { hi, lo: low.lo }
+}
+
+priv fn I128.unsigned(x: I128) -> uint.U128 { uint.U128.from_halves(x.hi, x.lo) }
+
+/// floor(a * b / d), exactly, though `a * b` may need 256 bits. Traps on a negative input, a zero `d`
+/// and a result over 2^127 - 1.
+pub fn I128.mul_div(a: I128, b: I128, d: I128) -> I128 {
+    assert !a.is_negative() && !b.is_negative() && !d.is_negative()
+    let quotient: Option<(uint.U128, uint.U128)> = try a.unsigned().mul_wide(b.unsigned()).div_rem_u128(d.unsigned())
+    assert quotient is .Some(_)
+    let (q, _) = quotient ?? (uint.U128.ZERO, uint.U128.ZERO)
+    let (hi, lo) = q.split()
+    assert hi & SIGN == 0
+    I128 { hi, lo }
+}
+
+priv const SMALL_MAX: u64 = 0x007f_ffff_ffff_ffff
+priv const SMALL_MIN: u64 = 0xff80_0000_0000_0000
+
+/// Values in 56 signed bits travel inside the `Val`, as every SDK sends them. Bigger ones are objects.
+pub fn I128.encode(x: I128) -> Val needs { Objects } {
+    let small = (x.hi == 0 && x.lo <= SMALL_MAX) || (x.hi == std.u64.MAX && x.lo >= SMALL_MIN)
+    if small { Val { raw: (x.lo << 8) | TAG_I128_SMALL } } else { Objects.i128_new(x.hi, x.lo) }
+}
+
+/// Traps unless `v` is an i128.
+pub fn I128.decode(v: Val) -> I128 needs { Objects } {
+    if v.tag() == TAG_I128_OBJECT { I128 { hi: Objects.i128_hi(v), lo: Objects.i128_lo(v) } } else { i128_from_small(v) }
+}
+
+priv fn i128_from_small(v: Val) -> I128 {
+    assert v.tag() == TAG_I128_SMALL
+    let body = v.raw >> 8
+    // Sign-extend from bit 55.
+    if body & 0x0080_0000_0000_0000 == 0 { I128 { hi: 0, lo: body } }
+    else { I128 { hi: std.u64.MAX, lo: body | 0xff00_0000_0000_0000 } }
+}

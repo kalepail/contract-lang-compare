@@ -1,0 +1,11 @@
+/// The part of SEP-41, Stellar's token interface, that contracts here call.
+namespace soroban
+
+priv const TRANSFER: Val = Val.symbol("transfer")
+
+/// Moves tokens, or traps. `from` must have authorized it: this contract always has for itself.
+pub fn transfer(token: Address, from: Address, to: Address, amount: I128Val) needs { Calls } {
+    let answer = Calls.call(token, TRANSFER, [Val.from_address(from), Val.from_address(to), amount.to_val()])
+    // SEP-41 returns nothing. Anything else isn't a SEP-41 token, and might be reporting a failure.
+    assert answer == Val.unit()
+}

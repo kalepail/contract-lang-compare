@@ -1,0 +1,8 @@
+{
+  "protocol": 30,
+  "functions": [
+    {"name": "quote", "in": [["reserve_in", "i128"], ["reserve_out", "i128"], ["amount_in", "i128"], ["fee_bps", "u32"]], "out": "result<i128,Error>"},
+    {"name": "primes", "in": [["n", "u32"]], "out": "u32"}
+  ],
+  "errors": {"Error": {"BadInput": 1, "TooBig": 2}}
+}

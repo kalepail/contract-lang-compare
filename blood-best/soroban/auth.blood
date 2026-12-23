@@ -1,0 +1,76 @@
+/// Who allowed a change. Every write and payment takes a `Permit`, and only the functions here make
+/// one, so a contract can't change anything without either a check or a visible `Permit.anyone`.
+namespace soroban
+
+@derive(Copy)
+pub struct Permit { priv given: () }
+
+/// Proof that `who` signed this call, for these arguments.
+@derive(Copy)
+pub struct Authorized<R> { priv who: Address<R> }
+
+/// Traps unless `a` signed this call.
+pub fn Address.authorize<R>(a: Address<R>) -> Authorized<R> needs { Auth } {
+    Auth.check(Val { raw: a.raw })
+    Authorized { who: a }
+}
+pub fn Authorized.address<R>(p: Authorized<R>) -> Address<R> { p.who }
+pub fn Authorized.permit<R>(_p: Authorized<R>) -> Permit { Permit { given: () } }
+
+/// For the constructor, which the host runs once, and for functions that anyone may really call.
+pub fn Permit.constructor() -> Permit { Permit { given: () } }
+pub fn Permit.anyone() -> Permit { Permit { given: () } }
+
+/// A time in seconds since 1970, in the host's own form.
+@derive(Copy)
+pub struct Timestamp { priv val: Val }
+
+/// Proof that a deadline has passed.
+@derive(Copy)
+pub struct Passed { priv at: Timestamp }
+
+@derive(Copy, Eq, Show)
+pub struct NotYet {}
+
+impl Stored for Timestamp {
+    fn to_val(x: Timestamp) -> Val { x.val }
+    fn from_val(v: Val) -> Timestamp {
+        assert v.tag() == TAG_U64_SMALL || v.tag() == TAG_U64_OBJECT
+        Timestamp { val: v }
+    }
+}
+
+/// True from the second `t` on.
+pub fn Timestamp.has_passed(t: Timestamp) -> bool needs { Read, Objects } { !u64_less(Read.now(), t.val) }
+
+/// Proof that `t` has passed, or `NotYet`.
+pub fn Timestamp.require_passed(t: Timestamp) -> Passed needs { Read, Objects } fails { NotYet } {
+    if !t.has_passed() { fail NotYet {} }
+    Passed { at: t }
+}
+/// Once a deadline has passed, whatever waited for it may happen without a signature.
+pub fn Passed.permit(_p: Passed) -> Permit { Permit { given: () } }
+
+/// A u64 in the host's own form, for ids and counters. Not a `Timestamp`, so the two can't be mixed up.
+@derive(Copy)
+pub struct U64 { priv val: Val }
+
+impl Stored for U64 {
+    fn to_val(x: U64) -> Val { x.val }
+    fn from_val(v: Val) -> U64 {
+        assert v.tag() == TAG_U64_SMALL || v.tag() == TAG_U64_OBJECT
+        U64 { val: v }
+    }
+}
+pub fn U64.zero() -> U64 { U64 { val: Val { raw: TAG_U64_SMALL } } }
+/// `x + 1`, for counters that start at zero. Traps at 2^56, which counting won't reach.
+pub fn U64.next(x: U64) -> U64 {
+    assert x.val.tag() == TAG_U64_SMALL
+    U64 { val: Val { raw: x.val.raw + (1 << 8) } }
+}
+pub fn U64.less_than(a: U64, b: U64) -> bool needs { Objects } { u64_less(a.val, b.val) }
+
+/// Small values usually travel inside the `Val`, but the host also accepts them as objects.
+priv fn u64_less(a: Val, b: Val) -> bool needs { Objects } {
+    if a.tag() == TAG_U64_SMALL && b.tag() == TAG_U64_SMALL { a.raw < b.raw } else { Objects.compare(a, b) < 0 }
+}

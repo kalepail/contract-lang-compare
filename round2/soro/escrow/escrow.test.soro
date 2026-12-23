@@ -1,0 +1,250 @@
+// Cast: 1 token admin, 2 arbiter, 3 buyer, 4 seller, 5 stranger, 9 the token.
+test "open moves the tokens, stores the escrow and announces it" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    assert open(address(3), address(4), 60i128, 2000u64) == 0u64
+    let move = [token, 'transfer', [address(3), self, 60i128], []]
+    assert auths == [address(3) authorizes self.open(address(3), address(4), 60i128, 2000u64) with [move]]
+    assert get(0u64) == Escrow(amount: 60i128, buyer: address(3), deadline: 2000u64, seller: address(4), state: 0)
+    assert invoke_at(token, 'balance', self) == 60i128
+    assert invoke_at(token, 'balance', address(3)) == 40i128
+    // The same buyer again: ids count up and the money adds up.
+    assert open(address(3), address(5), 40i128, 1001u64) == 1u64
+    assert events == [event(token, ['transfer', address(3), self], 40i128), event(self, ['open', 1u64], 40i128)]
+    assert get(1u64) == Escrow(amount: 40i128, buyer: address(3), deadline: 1001u64, seller: address(5), state: 0)
+    assert get(0u64).amount == 60i128
+    assert invoke_at(token, 'balance', self) == 100i128
+}
+
+test "release pays the seller once, before or after the deadline" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    _ = open(address(3), address(4), 40i128, 2000u64)
+    release(0u64)
+    assert events == [event(token, ['transfer', self, address(4)], 60i128), event(self, ['release', 0u64], 60i128)]
+    assert get(0u64) == Escrow(amount: 60i128, buyer: address(3), deadline: 2000u64, seller: address(4), state: 1)
+    release(1u64)
+    assert auths == [address(3) authorizes self.release(1u64)]
+    assert invoke_at(token, 'balance', address(4)) == 100i128
+    assert invoke_at(token, 'balance', self) == 0i128
+    // Late as well, and never twice by any route.
+    assert invoke_at(token, 'mint', address(3), 7i128) == unit
+    _ = open(address(3), address(4), 7i128, 2000u64)
+    ledger(101, 9000u64)
+    assert release(0u64) fails NotOpen
+    assert refund(0u64) fails NotOpen
+    assert resolve(0u64, true) fails NotOpen
+    assert resolve(0u64, false) fails NotOpen
+    release(2u64)
+    assert invoke_at(token, 'balance', address(4)) == 107i128
+}
+
+test "refund needs nobody's signature, only the deadline" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    _ = open(address(3), address(4), 40i128, 2000u64)
+    deny auth
+    ledger(101, 1999u64)
+    assert refund(0u64) fails TooEarly
+    assert get(0u64).state == 0
+    ledger(102, 2000u64)
+    refund(0u64)
+    assert events == [event(token, ['transfer', self, address(3)], 60i128), event(self, ['refund', 0u64], 60i128)]
+    assert get(0u64) == Escrow(amount: 60i128, buyer: address(3), deadline: 2000u64, seller: address(4), state: 2)
+    ledger(103, 2001u64)
+    refund(1u64)
+    assert auths == []
+    assert invoke_at(token, 'balance', address(3)) == 100i128
+    assert invoke_at(token, 'balance', address(4)) == 0i128
+    assert refund(0u64) fails NotOpen
+    mock auth
+    assert release(0u64) fails NotOpen
+}
+
+test "the arbiter pays either side, whatever the deadline" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    _ = open(address(3), address(4), 40i128, 2000u64)
+    resolve(0u64, true)
+    assert auths == [address(2) authorizes self.resolve(0u64, true)]
+    assert get(0u64).state == 1
+    resolve(1u64, false)
+    assert events == [event(token, ['transfer', self, address(3)], 40i128), event(self, ['refund', 1u64], 40i128)]
+    assert get(1u64).state == 2
+    assert invoke_at(token, 'balance', address(4)) == 60i128
+    assert invoke_at(token, 'balance', address(3)) == 40i128
+}
+
+test "errors come in the specified order and use up no id" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    assert open(address(3), address(4), 0i128, 0u64) fails BadAmount
+    assert open(address(3), address(4), -1i128, 2000u64) fails BadAmount
+    assert open(address(3), address(4), 1i128, 1000u64) fails BadDeadline
+    assert open(address(3), address(4), 1i128, 999u64) fails BadDeadline
+    assert release(0u64) fails NotFound
+    assert refund(0u64) fails NotFound
+    assert resolve(0u64, true) fails NotFound
+    assert get(0u64) fails NotFound
+    // The token rejects this one after the escrow was written: all of it rolls back.
+    assert fails(open(address(3), address(4), 101i128, 2000u64)) == error(2)
+    assert get(0u64) fails NotFound
+    assert open(address(3), address(4), 1i128, 1001u64) == 0u64
+    assert refund(0u64) fails TooEarly
+    assert get(1u64) fails NotFound
+}
+
+test "nobody opens, releases or resolves without signing" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    deny auth
+    assert fails(open(address(3), address(4), 1i128, 2000u64)) != unit
+    // The contract holds other people's tokens, so nobody may open an escrow in its name.
+    assert fails(open(self, address(5), 60i128, 2000u64)) != unit
+    assert fails(release(0u64)) != unit
+    assert fails(resolve(0u64, true)) != unit
+    assert fails(resolve(0u64, false)) != unit
+    assert get(0u64).state == 0
+    assert get(1u64) fails NotFound
+    assert invoke_at(token, 'balance', self) == 60i128
+}
+
+test "a failed payout leaves the escrow open" {
+    init(address(9), address(2))
+    mock auth
+    ledger(100, 1000u64)
+    mock(address(9), 'transfer', [address(3), self, 60i128], unit)
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    adversary(address(8), 'reject')
+    setup token_id = address(8)
+    ledger(101, 2000u64)
+    assert fails(release(0u64)) != unit
+    assert fails(refund(0u64)) != unit
+    assert fails(resolve(0u64, false)) != unit
+    assert get(0u64).state == 0
+}
+
+test "every write renews the escrow to 535,680 ledgers" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    _ = open(address(3), address(4), 40i128, 2000u64)
+    assert ttl('Persistent', 0u64) == 535680
+    assert ttl() == 535680
+    ledger(101, 3000u64)
+    assert ttl('Persistent', 0u64) == 535679
+    release(0u64)
+    assert ttl('Persistent', 0u64) == 535680
+    ledger(100100, 4000u64)
+    refund(1u64)
+    assert ttl('Persistent', 1u64) == 535680
+    assert ttl() == 535680
+}
+
+test "wrong argument types fail" {
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    _ = open(address(3), address(4), 60i128, 2000u64)
+    assert fails(invoke_at(self, 'open', 3, address(4), 1i128, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), 4, 1i128, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), "seller", 1i128, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), unit, 1i128, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1u128, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1u64, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1i256, 2000u64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1i128, 2000)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1i128, 2000i64)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1i128, 2000i128)) != unit
+    assert fails(invoke_at(self, 'open', address(3), address(4), 1i128, unit)) != unit
+    assert get(1u64) fails NotFound
+    assert fails(invoke_at(self, 'get', 0)) != error(NotFound)
+    assert fails(invoke_at(self, 'get', 0i64)) != error(NotFound)
+    assert fails(invoke_at(self, 'get', address(3))) != error(NotFound)
+    assert fails(invoke_at(self, 'release', 0)) != error(NotFound)
+    assert fails(invoke_at(self, 'release', 0i128)) != error(NotFound)
+    assert fails(invoke_at(self, 'refund', 0)) != error(NotFound)
+    assert fails(invoke_at(self, 'resolve', 0, true)) != error(NotFound)
+    assert fails(invoke_at(self, 'resolve', 0u64, 1)) != unit
+    assert fails(invoke_at(self, 'resolve', 0u64, 0)) != unit
+    assert fails(invoke_at(self, 'resolve', 0u64, unit)) != unit
+    assert fails(invoke_at(self, 'resolve', 0u64)) != unit
+    assert get(0u64).state == 0
+}
+
+test "the largest amount and deadline survive the round trip" {
+    let max = 170141183460469231731687303715884105727i128
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(1))
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), max) == unit
+    _ = open(address(3), address(4), max, 18446744073709551615u64)
+    assert get(0u64) == Escrow(amount: max, buyer: address(3), deadline: 18446744073709551615u64, seller: address(4), state: 0)
+    assert refund(0u64) fails TooEarly
+    assert open(address(3), address(4), -170141183460469231731687303715884105728i128, 2000u64) fails BadAmount
+    release(0u64)
+    assert invoke_at(token, 'balance', address(4)) == max
+}
+
+test "works with a Stellar asset contract" {
+    let token = asset(hex("0000000161616100000000000000000000000000000000000000000000000000000000000000000000000004"), 0)
+    init(token, address(2))
+    mock auth
+    ledger(100, 1000u64)
+    assert invoke_at(token, 'mint', address(3), 100i128) == unit
+    assert open(address(3), address(4), 60i128, 2000u64) == 0u64
+    assert open(address(3), address(4), 40i128, 2000u64) == 1u64
+    assert invoke_at(token, 'balance', self) == 100i128
+    release(0u64)
+    ledger(101, 2000u64)
+    refund(1u64)
+    assert invoke_at(token, 'balance', address(4)) == 60i128
+    assert invoke_at(token, 'balance', address(3)) == 40i128
+    assert invoke_at(token, 'balance', self) == 0i128
+}
+
+test "the constructor rejects a token that is not an address" {
+    assert fails(init("token", address(2))) != unit
+}
+
+test "the constructor rejects an arbiter that is not an address" {
+    assert fails(init(address(9), 2)) != unit
+}

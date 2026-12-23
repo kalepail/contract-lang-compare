@@ -1,0 +1,42 @@
+/// Two pure functions: a constant-product swap quote and a prime count.
+namespace calc
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadInput, TooBig }
+
+pub fn Error.code(e: Error) -> u32 { match e { .BadInput => 1, .TooBig => 2 } }
+
+priv const FULL_BPS: u32 = 10_000
+/// 2^110.
+priv const LIMIT: soroban.I128 = soroban.I128.from_bits(1 << 46, 0)
+
+/// floor(net * reserve_out / (reserve_in * 10000 + net)), where net = amount_in * (10000 - fee_bps).
+/// Exact: with inputs up to 2^110, the divisor stays below 2^125, and `mul_div` never rounds early.
+pub fn quote(reserve_in: soroban.I128, reserve_out: soroban.I128, amount_in: soroban.I128, fee_bps: u32)
+    -> soroban.I128 fails { Error } {
+    let positive = reserve_in.is_positive() && reserve_out.is_positive() && amount_in.is_positive()
+    if !positive || fee_bps > FULL_BPS { fail .BadInput }
+    if LIMIT.less_than(reserve_in) || LIMIT.less_than(reserve_out) || LIMIT.less_than(amount_in) { fail .TooBig }
+
+    let net = amount_in.times(FULL_BPS - fee_bps)
+    // Below 2^125. If this could overflow, the zero would make `mul_div` trap.
+    let total = reserve_in.times(FULL_BPS).add(net) ?? soroban.I128.zero()
+    soroban.I128.mul_div(net, reserve_out, total)
+}
+
+/// How many primes are at most `n`, by trial division.
+pub fn primes(n: u32) -> u32 {
+    let count: u32 = 0
+    for k in 2..=n { if is_prime(k) { count += 1 } }
+    count
+}
+
+/// `k` is at least 2. `d` stays below 2^16 + 1, so its square needs 64 bits.
+priv fn is_prime(k: u32) -> bool {
+    let d: u32 = 2
+    while d.to_u64() * d.to_u64() <= k.to_u64() {
+        if k % d == 0 { return false }
+        d += 1
+    }
+    true
+}

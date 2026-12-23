@@ -1,0 +1,127 @@
+/// What a contract may ask the host for, split so that a signature shows what it can do. The
+/// operations are `priv`: contracts name these services in `needs`, and use the typed API built on them.
+namespace soroban
+
+@derive(Copy, Eq, Show)
+pub enum Durability { Temporary, Persistent, Instance }
+
+pub service Read {
+    priv fn get(key: Val, d: Durability) -> Option<Val>
+    /// For an entry that is always there: one host call instead of two. Traps if it isn't.
+    priv fn must_get(key: Val, d: Durability) -> Val
+    priv fn now() -> Val
+    priv fn this() -> Val
+}
+pub service Write {
+    priv fn put(key: Val, value: Val, d: Durability)
+    /// Once the entry has under `threshold` ledgers left, extends it to `extend_to`.
+    priv fn keep_alive(key: Val, d: Durability, threshold: u32, extend_to: u32)
+    priv fn keep_instance_alive(threshold: u32, extend_to: u32)
+}
+pub service Auth {
+    priv fn check(a: Val)
+}
+pub service Events {
+    priv fn publish(topics: [Val], data: Val)
+}
+pub service Calls {
+    priv fn call(contract: Val, func: Val, args: [Val]) -> Val
+}
+/// Host objects: wide integers and structs. No authority, so it's safe to need anywhere.
+pub service Objects {
+    priv fn i128_new(hi: u64, lo: u64) -> Val
+    priv fn i128_hi(v: Val) -> u64
+    priv fn i128_lo(v: Val) -> u64
+    /// Compares two numbers of one type, at least one of them an object: -1, 0 or 1.
+    priv fn compare(a: Val, b: Val) -> i64
+    priv fn pack(names: str, values: [Val]) -> Val
+    priv fn unpack(from: Val, names: str, mut values: [Val])
+}
+
+/// What a contract function `needs`, and what its export `provide`s. The compiler refuses a `View`
+/// that writes, asks for a signature, emits an event or calls another contract.
+pub bundle View = { ReadHost }
+pub bundle Change = { ReadHost, WriteHost }
+
+/// Plain `u64`s: Blood passes a struct with a `priv` field to C as a pointer.
+priv extern service Sys {
+    fn has(k: u64, t: u64) -> u64 = "sb_has"
+    fn get(k: u64, t: u64) -> u64 = "sb_get"
+    fn put(k: u64, v: u64, t: u64) -> u64 = "sb_put"
+    fn extend_data_ttl(k: u64, t: u64, threshold: u64, extend_to: u64) -> u64 = "sb_extend_data_ttl"
+    fn extend_instance_ttl(threshold: u64, extend_to: u64) -> u64 = "sb_extend_instance_ttl"
+    fn require_auth(a: u64) -> u64 = "sb_require_auth"
+    fn contract_event(topics: u64, data: u64) -> u64 = "sb_contract_event"
+    fn vec_of(items: [Val]) -> u64 = "sb_vec_of"
+    fn struct_pack(names: [u8], values: [Val]) -> u64 = "sb_struct_pack"
+    fn struct_unpack(from: u64, names: [u8], mut values: [Val]) -> u64 = "sb_struct_unpack"
+    fn ledger_timestamp() -> u64 = "sb_ledger_timestamp"
+    fn call(contract: u64, func: u64, args: u64) -> u64 = "sb_call"
+    fn current_address() -> u64 = "sb_current_address"
+    fn i128_new(hi: u64, lo: u64) -> u64 = "sb_i128_new"
+    fn i128_hi(v: u64) -> u64 = "sb_i128_hi"
+    fn i128_lo(v: u64) -> u64 = "sb_i128_lo"
+    fn compare(a: u64, b: u64) -> i64 = "sb_compare"
+}
+
+priv fn Durability.code(d: Durability) -> u64 {
+    match d { .Temporary => 0, .Persistent => 1, .Instance => 2 }
+}
+
+priv fn u32_val(n: u32) -> u64 { (n.to_u64() << 32) | TAG_U32 }
+
+pub layer ReadHost: Read, Objects needs { Sys } {
+    fn get(key: Val, d: Durability) -> Option<Val> {
+        if Sys.has(key.raw, d.code()) == 1 { .Some(Val { raw: Sys.get(key.raw, d.code()) }) } else { .None }
+    }
+    fn must_get(key: Val, d: Durability) -> Val { Val { raw: Sys.get(key.raw, d.code()) } }
+    fn now() -> Val { Val { raw: Sys.ledger_timestamp() } }
+    fn this() -> Val { Val { raw: Sys.current_address() } }
+    fn i128_new(hi: u64, lo: u64) -> Val { Val { raw: Sys.i128_new(hi, lo) } }
+    fn i128_hi(v: Val) -> u64 { Sys.i128_hi(v.raw) }
+    fn i128_lo(v: Val) -> u64 { Sys.i128_lo(v.raw) }
+    fn compare(a: Val, b: Val) -> i64 { Sys.compare(a.raw, b.raw) }
+    fn pack(names: str, values: [Val]) -> Val { Val { raw: Sys.struct_pack(names, values) } }
+    fn unpack(from: Val, names: str, mut values: [Val]) { let _ = Sys.struct_unpack(from.raw, names, mut values) }
+}
+pub layer WriteHost: Write, Auth, Events, Calls needs { Sys } {
+    fn put(key: Val, value: Val, d: Durability) { let _ = Sys.put(key.raw, value.raw, d.code()) }
+    fn keep_alive(key: Val, d: Durability, threshold: u32, extend_to: u32) {
+        let _ = Sys.extend_data_ttl(key.raw, d.code(), u32_val(threshold), u32_val(extend_to))
+    }
+    fn keep_instance_alive(threshold: u32, extend_to: u32) {
+        let _ = Sys.extend_instance_ttl(u32_val(threshold), u32_val(extend_to))
+    }
+    fn check(a: Val) { let _ = Sys.require_auth(a.raw) }
+    fn publish(topics: [Val], data: Val) { let _ = Sys.contract_event(Sys.vec_of(topics), data.raw) }
+    fn call(contract: Val, func: Val, args: [Val]) -> Val { Val { raw: Sys.call(contract.raw, func.raw, Sys.vec_of(args)) } }
+}
+
+/// Publishes an event.
+pub fn publish(topics: [Val], data: Val) needs { Events } { Events.publish(topics, data) }
+
+/// Calls any function of another contract. For SEP-41 tokens, `Token` is safer. An error in the other
+/// contract undoes this whole call too. `from_val` on the answer checks its type.
+pub fn call<R>(_by: Permit, contract: Address<R>, func: Val, args: [Val]) -> Val needs { Calls } {
+    Calls.call(Val { raw: contract.raw }, func, args)
+}
+/// This contract's own address.
+pub fn this<R>() -> Address<R> needs { Read } { Address.from_val(Read.this()) }
+
+/// A contract's struct `T` as the host stores it: a map from field names to values.
+@derive(Copy)
+pub struct Packed<T> { priv val: Val }
+
+impl<T> Stored for Packed<T> {
+    fn to_val(x: Packed<T>) -> Val { x.val }
+    fn from_val(v: Val) -> Packed<T> {
+        assert v.tag() == TAG_MAP_OBJECT
+        Packed { val: v }
+    }
+}
+/// `names` holds the field names, sorted, with commas between them. Traps unless there is one for each value.
+pub fn pack<T>(names: str, values: [Val]) -> Packed<T> needs { Objects } { Packed<T> { val: Objects.pack(names, values) } }
+/// Fills `values` with the fields, in the same order.
+pub fn Packed.unpack<T>(p: Packed<T>, names: str, mut values: [Val]) needs { Objects } {
+    Objects.unpack(p.val, names, mut values)
+}

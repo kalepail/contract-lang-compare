@@ -1,0 +1,95 @@
+/// The contract's logic, in memory. `hosttest/` runs the finished wasm in the real host, where
+/// authorization, storage lifetimes and rollback are tested too.
+namespace escrow
+
+priv fn n(x: u64) -> soroban.U64Val needs { soroban.Control } { soroban.U64Val.decode(soroban.Control.u64_object(x)) }
+
+priv fn tokens(x: u64) -> soroban.I128Val needs { soroban.Ints } {
+    soroban.I128Val.decode(soroban.I128.from_u64(x).encode())
+}
+
+priv fn people() -> (soroban.Address, soroban.Address, soroban.Address) needs { soroban.Control } {
+    (soroban.Address.fake(1), soroban.Address.fake(2), soroban.Address.fake(3))
+}
+
+test "errors come in the order of the spec" {
+    provide { soroban.Memory } {
+        let (buyer, seller, arbiter) = people()
+        init(soroban.Address.fake(9), arbiter)
+        soroban.Control.sign(buyer)
+        soroban.Control.give(buyer, soroban.I128.from_u64(100))
+        soroban.Control.set_time(n(50))
+        assert (try open(buyer, seller, tokens(0), n(0))) is .Err(.BadAmount)
+        assert (try open(buyer, seller, tokens(1), n(50))) is .Err(.BadDeadline)
+        assert (try release(n(0))) is .Err(.NotFound)
+        let id = open(buyer, seller, tokens(1), n(51))?
+        assert (try refund(id)) is .Err(.TooEarly)
+        assert (try get(id.next())) is .Err(.NotFound)
+        release(id)?
+        assert (try refund(id)) is .Err(.NotOpen)
+    }
+}
+
+test "only the buyer opens and releases, and only the arbiter resolves" {
+    provide { soroban.Memory, std.test.TrapChild } {
+        let (buyer, seller, arbiter) = people()
+        init(soroban.Address.fake(9), arbiter)
+        soroban.Control.give(buyer, soroban.I128.from_u64(100))
+        soroban.Control.sign(seller)
+        std.test.expect_trap(|| { let _ = try open(buyer, seller, tokens(1), n(9)) })
+        soroban.Control.sign(buyer)
+        let id = open(buyer, seller, tokens(1), n(9))?
+        std.test.expect_trap(|| { let _ = try resolve(id, true) })
+        soroban.Control.unsign_all()
+        soroban.Control.sign(arbiter)
+        std.test.expect_trap(|| { let _ = try release(id) })
+        resolve(id, false)?
+    }
+}
+
+/// Random calls, checked against a plain model: who holds what, and the state of every escrow.
+test "every token is with the buyer, the seller or an open escrow" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        provide { soroban.Memory } {
+            let (buyer, seller, arbiter) = people()
+            init(soroban.Address.fake(9), arbiter)
+            soroban.Control.sign(buyer)
+            soroban.Control.sign(arbiter)
+            soroban.Control.give(buyer, soroban.I128.from_u64(1_000_000))
+            let (amounts, deadlines, states): (Vec<u64>, Vec<u64>, Vec<u32>) = ([], [], [])
+            let ok = true
+            for now in 0..20 {
+                soroban.Control.set_time(n(now))
+                if t.pick(3) == 0 {
+                    let (amount, deadline) = (t.pick(1_000), t.pick(30))
+                    let opened = (try open(buyer, seller, tokens(amount), n(deadline))) is .Ok(_)
+                    if opened != (amount > 0 && deadline > now) { ok = false }
+                    if opened { amounts.push(amount); deadlines.push(deadline); states.push(IS_OPEN) }
+                } else {
+                    let i = t.pick(8)
+                    let (action, to_seller) = (t.pick(3), t.pick(2) == 0)
+                    let result = match action {
+                        0 => try release(n(i))
+                        1 => try refund(n(i))
+                        _ => try resolve(n(i), to_seller)
+                    }
+                    let known = i < states.len()
+                    let allowed = known && states[i] == IS_OPEN && (action != 1 || now >= deadlines[i])
+                    if (result is .Ok(_)) != allowed { ok = false }
+                    if allowed {
+                        states[i] = if action == 0 || (action == 2 && to_seller) { SELLER_PAID } else { BUYER_REFUNDED }
+                    }
+                }
+            }
+            let (held, paid): (u64, u64) = (0, 0)
+            for i in 0..states.len() {
+                if states[i] == IS_OPEN { held += amounts[i] }
+                if states[i] == SELLER_PAID { paid += amounts[i] }
+                if Escrow.decode(get(n(i)) ?? soroban.Val.unit()).state != states[i] { ok = false }
+            }
+            ok && soroban.Control.held_by(soroban.Calls.this()) == soroban.I128.from_u64(held)
+                && soroban.Control.held_by(seller) == soroban.I128.from_u64(paid)
+                && soroban.Control.held_by(buyer) == soroban.I128.from_u64(1_000_000 - held - paid)
+        }
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+soroban-sdk = { version = "30", features = ["testutils"] }
+num-bigint = "0.4"
+
+# The host is slow unoptimized, and these tests make thousands of calls.
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace]

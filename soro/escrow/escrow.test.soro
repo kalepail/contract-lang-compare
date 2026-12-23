@@ -1,0 +1,219 @@
+// Runs against a real Stellar asset contract wherever money moves.
+
+test "open takes the money, stores the escrow, counts ids and announces it" {
+    let buyer = address(1)
+    let seller = address(2)
+    let sac = asset(hex("0000000161616100000000000000000000000000000000000000000000000000000000000000000000000004"), 0)
+    mock auth
+    assert invoke_at(sac, 'set_admin', address(9)) == unit
+    assert invoke_at(sac, 'mint', buyer, 1000i128) == unit
+    init(sac, address(3))
+    ledger(100, 500u64)
+    assert open(buyer, seller, 300i128, 501u64) == 0u64
+    let paid = [sac, 'transfer', [buyer, self, 300i128], []]
+    assert auths == [[buyer, [self, 'open', [buyer, seller, 300i128, 501u64], [paid]]]]
+    assert env::get(events, len(events) - 1) == event(self, ['open', 0u64], 300i128)
+    assert len(events) == 2
+    assert invoke_at(self, 'get', 0u64) == ['amount': 300i128, 'buyer': buyer, 'deadline': 501u64, 'seller': seller, 'state': 0]
+    assert invoke_at(sac, 'balance', buyer) == 700i128
+    assert invoke_at(sac, 'balance', self) == 300i128
+    assert open(buyer, seller, 1i128, 18446744073709551615u64) == 1u64
+    assert open(seller, buyer, 701i128, 501u64) fails 10
+    assert open(buyer, seller, 699i128, 501u64) == 2u64
+    assert invoke_at(sac, 'balance', self) == 1000i128
+}
+
+test "release pays the seller once, signed by the buyer only" {
+    let buyer = address(1)
+    let seller = address(2)
+    let sac = asset(hex("0000000161616100000000000000000000000000000000000000000000000000000000000000000000000004"), 0)
+    mock auth
+    assert invoke_at(sac, 'set_admin', address(9)) == unit
+    assert invoke_at(sac, 'mint', buyer, 1000i128) == unit
+    init(sac, address(3))
+    ledger(100, 500u64)
+    _ = open(buyer, seller, 300i128, 600u64)
+    _ = open(buyer, seller, 40i128, 600u64)
+    ledger(200, 700u64)
+    release(0u64)
+    assert auths == [buyer authorizes self.release(0u64)]
+    assert env::get(events, len(events) - 1) == event(self, ['release', 0u64], 300i128)
+    assert len(events) == 2
+    assert invoke_at(self, 'get', 0u64) == ['amount': 300i128, 'buyer': buyer, 'deadline': 600u64, 'seller': seller, 'state': 1]
+    assert invoke_at(self, 'get', 1u64) == ['amount': 40i128, 'buyer': buyer, 'deadline': 600u64, 'seller': seller, 'state': 0]
+    assert invoke_at(sac, 'balance', seller) == 300i128
+    assert invoke_at(sac, 'balance', self) == 40i128
+    assert release(0u64) fails NotOpen
+    assert refund(0u64) fails NotOpen
+    assert resolve(0u64, true) fails NotOpen
+    assert resolve(0u64, false) fails NotOpen
+    assert invoke_at(sac, 'balance', self) == 40i128
+}
+
+test "refund needs the deadline and nobody's signature" {
+    let buyer = address(1)
+    let seller = address(2)
+    let sac = asset(hex("0000000161616100000000000000000000000000000000000000000000000000000000000000000000000004"), 0)
+    mock auth
+    assert invoke_at(sac, 'set_admin', address(9)) == unit
+    assert invoke_at(sac, 'mint', buyer, 1000i128) == unit
+    init(sac, address(3))
+    ledger(100, 500u64)
+    _ = open(buyer, seller, 300i128, 600u64)
+    deny auth
+    assert refund(0u64) fails TooEarly
+    ledger(200, 599u64)
+    assert refund(0u64) fails TooEarly
+    ledger(201, 600u64)
+    refund(0u64)
+    assert auths == []
+    assert env::get(events, len(events) - 1) == event(self, ['refund', 0u64], 300i128)
+    assert len(events) == 2
+    assert invoke_at(self, 'get', 0u64) == ['amount': 300i128, 'buyer': buyer, 'deadline': 600u64, 'seller': seller, 'state': 2]
+    assert invoke_at(sac, 'balance', buyer) == 1000i128
+    assert invoke_at(sac, 'balance', self) == 0i128
+    assert refund(0u64) fails NotOpen
+}
+
+test "resolve pays either side, signed by the arbiter only" {
+    let buyer = address(1)
+    let seller = address(2)
+    let arbiter = address(3)
+    let sac = asset(hex("0000000161616100000000000000000000000000000000000000000000000000000000000000000000000004"), 0)
+    mock auth
+    assert invoke_at(sac, 'set_admin', address(9)) == unit
+    assert invoke_at(sac, 'mint', buyer, 1000i128) == unit
+    init(sac, arbiter)
+    ledger(100, 500u64)
+    _ = open(buyer, seller, 300i128, 600u64)
+    _ = open(buyer, seller, 50i128, 600u64)
+    resolve(0u64, true)
+    assert auths == [arbiter authorizes self.resolve(0u64, true)]
+    assert env::get(events, len(events) - 1) == event(self, ['release', 0u64], 300i128)
+    assert invoke_at(sac, 'balance', seller) == 300i128
+    assert get(0u64).state == 1
+    resolve(1u64, false)
+    assert auths == [arbiter authorizes self.resolve(1u64, false)]
+    assert env::get(events, len(events) - 1) == event(self, ['refund', 1u64], 50i128)
+    assert invoke_at(sac, 'balance', buyer) == 700i128
+    assert invoke_at(sac, 'balance', self) == 0i128
+    assert get(1u64).state == 2
+}
+
+test "nothing moves without the right signature" {
+    let sac = address(8)
+    init(sac, address(3))
+    ledger(100, 500u64)
+    mock auth
+    mock call Token(sac).transfer(address(1), self, 5i128) => unit
+    _ = open(address(1), address(2), 5i128, 600u64)
+    deny auth
+    assert fails(open(address(1), address(2), 5i128, 600u64)) != unit
+    assert fails(release(0u64)) != unit
+    assert fails(resolve(0u64, true)) != unit
+    assert fails(resolve(0u64, false)) != unit
+    assert get(0u64).state == 0
+}
+
+test "open checks the amount, then the deadline" {
+    init(address(8), address(3))
+    ledger(100, 500u64)
+    mock auth
+    assert open(address(1), address(2), 0i128, 600u64) fails BadAmount
+    assert open(address(1), address(2), -1i128, 0u64) fails BadAmount
+    assert open(address(1), address(2), -170141183460469231731687303715884105728i128, 600u64) fails BadAmount
+    assert open(address(1), address(2), 1i128, 500u64) fails BadDeadline
+    assert open(address(1), address(2), 1i128, 0u64) fails BadDeadline
+}
+
+test "unknown ids are not found" {
+    init(address(8), address(3))
+    mock auth
+    assert get(0u64) fails NotFound
+    assert release(0u64) fails NotFound
+    assert refund(0u64) fails NotFound
+    assert resolve(0u64, true) fails NotFound
+    assert get(18446744073709551615u64) fails NotFound
+}
+
+test "a failed transfer changes nothing and uses up no id" {
+    let sac = address(8)
+    init(sac, address(3))
+    ledger(100, 500u64)
+    mock auth
+    adversary(sac, 'reject')
+    assert fails(open(address(1), address(2), 5i128, 600u64)) != unit
+    assert get(0u64) fails NotFound
+    adversary(sac, 'malformed')
+    assert fails(open(address(1), address(2), 5i128, 600u64)) != unit
+    assert get(0u64) fails NotFound
+    adversary(sac, 'noop')
+    assert open(address(1), address(2), 5i128, 600u64) == 0u64
+    adversary(sac, 'trap')
+    assert fails(release(0u64)) != unit
+    assert get(0u64).state == 0
+}
+
+test "every write renews the escrow for 31 days" {
+    let sac = address(8)
+    init(sac, address(3))
+    ledger(100, 500u64)
+    mock auth
+    adversary(sac, 'noop')
+    _ = open(address(1), address(2), 5i128, 600u64)
+    _ = open(address(1), address(2), 5i128, 600u64)
+    _ = open(address(1), address(2), 5i128, 600u64)
+    assert ttl('Persistent', 0u64) == 535680
+    assert ttl() == 535680
+    ledger(110, 600u64)
+    assert ttl('Persistent', 0u64) == 535670
+    release(0u64)
+    refund(1u64)
+    resolve(2u64, false)
+    assert ttl('Persistent', 0u64) == 535680
+    assert ttl('Persistent', 1u64) == 535680
+    assert ttl('Persistent', 2u64) == 535680
+}
+
+test "wrong types fail" {
+    let sac = address(8)
+    init(sac, address(3))
+    ledger(100, 500u64)
+    mock auth
+    adversary(sac, 'noop')
+    let a = address(1)
+    let b = address(2)
+    assert fails(invoke_at(self, 'open', 1, b, 5i128, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, 1, 5i128, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, unit, 5i128, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, "x", 5i128, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5u128, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5u64, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5i256, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5i128, 600)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5i128, 600i64)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5i128, 600i128)) != unit
+    assert fails(invoke_at(self, 'open', a, b, 5i128)) != unit
+    // A muxed account is not a plain address.
+    let muxed = xdr("000000120000000200000000000000071111111111111111111111111111111111111111111111111111111111111111")
+    assert fails(invoke_at(self, 'open', a, muxed, 5i128, 600u64)) != unit
+    assert fails(invoke_at(self, 'open', muxed, b, 5i128, 600u64)) != unit
+    assert invoke_at(self, 'open', a, b, 5i128, 600u64) == 0u64
+    assert fails(invoke_at(self, 'release', 0)) != unit
+    assert fails(invoke_at(self, 'release', 0i64)) != unit
+    assert fails(invoke_at(self, 'refund', 0)) != unit
+    assert fails(invoke_at(self, 'get', 0)) != unit
+    assert fails(invoke_at(self, 'resolve', 0, true)) != unit
+    assert fails(invoke_at(self, 'resolve', 0u64, 1)) != unit
+    assert fails(invoke_at(self, 'resolve', 0u64, unit)) != unit
+    assert fails(invoke_at(self, 'resolve', 0u64)) != unit
+    assert get(0u64).state == 0
+}
+
+test "the constructor takes two addresses" {
+    assert fails(init(1, address(3))) != unit
+    reset()
+    assert fails(init(address(8), 1)) != unit
+    reset()
+    assert fails(init(address(8))) != unit
+}

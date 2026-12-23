@@ -1,0 +1,30 @@
+/// The part of SEP-41, Stellar's token interface, that moves tokens.
+namespace soroban
+
+@derive(Copy)
+priv struct TokenRole {}
+
+/// Another contract, which follows SEP-41.
+@derive(Copy)
+pub struct Token { priv at: Address<TokenRole> }
+
+impl Stored for Token {
+    fn to_val(x: Token) -> Val { Stored.to_val(x.at) }
+    fn from_val(v: Val) -> Token { Token { at: Address.from_val(v) } }
+}
+
+priv const TRANSFER: Val = Val.symbol("transfer")
+
+/// Moves tokens from someone who signed this call to this contract. Traps if they have too few.
+pub fn Token.pull<R>(t: Token, from: Authorized<R>, amount: Positive) needs { Calls, Read } {
+    t.transfer(Val { raw: from.who.raw }, Read.this(), amount)
+}
+/// Pays out tokens that this contract holds.
+pub fn Token.pay<R>(t: Token, _by: Permit, to: Address<R>, amount: Positive) needs { Calls, Read } {
+    t.transfer(Read.this(), Val { raw: to.raw }, amount)
+}
+priv fn Token.transfer(t: Token, from: Val, to: Val, amount: Positive) needs { Calls } {
+    let answer = Calls.call(Val { raw: t.at.raw }, TRANSFER, [from, to, amount.val])
+    // SEP-41 returns nothing. Anything else isn't a SEP-41 token, and might be reporting a failure.
+    assert answer == Val.unit()
+}

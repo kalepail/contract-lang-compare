@@ -1,0 +1,18 @@
+/// The wasm boundary: decode arguments, wire the real host, turn a failure into an error value.
+namespace calc
+
+priv fn amount(raw: u64) -> soroban.I128 needs { soroban.Ints } { soroban.I128.decode(soroban.Val.from_raw(raw)) }
+
+@export("quote")
+pub fn export_quote(reserve_in: u64, reserve_out: u64, amount_in: u64, fee_bps: u64) -> u64 {
+    provide { soroban.Host } {
+        let fee_bps = soroban.Val.from_raw(fee_bps).to_u32()
+        match (try quote(amount(reserve_in), amount(reserve_out), amount(amount_in), fee_bps)) {
+            .Ok(out) => out.encode().to_raw()
+            .Err(e) => soroban.Val.from_error(e.code()).to_raw()
+        }
+    }
+}
+
+@export("primes")
+pub fn export_primes(n: u64) -> u64 { soroban.Val.from_u32(primes(soroban.Val.from_raw(n).to_u32())).to_raw() }

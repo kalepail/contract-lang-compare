@@ -1,0 +1,159 @@
+/// An in-memory host for tests. It provides the same services, and every contract it can call is a
+/// SEP-41 token. Storage lifetimes aren't modelled: test those in the real host.
+namespace soroban
+
+pub struct MemoryState {
+    priv keys: Vec<Val>
+    priv values: Vec<Val>
+    priv wide: Vec<I128>
+    priv structs: Vec<(str, Vec<Val>)>
+    priv held: Vec<(Address, I128)>
+    priv signed: Vec<Address>
+    priv events: Vec<Event>
+    priv now: Val = Val { raw: TAG_U64_SMALL }
+}
+
+/// A published event, for tests to look at.
+pub struct Event { pub topics: Vec<Val>, pub data: Val }
+
+/// What a test may do that a contract may not.
+pub service Control {
+    /// Makes `a` sign the calls that follow.
+    fn sign(a: Address)
+    fn unsign_all()
+    fn event_count() -> u64
+    /// The `i`th event, counted from 0.
+    fn event(i: u64) -> Event
+    fn set_time(t: U64Val)
+    /// The object form of a u64, which the host allows for small ones too.
+    fn u64_object(n: u64) -> Val
+    fn give(a: Address, amount: I128)
+    fn held_by(a: Address) -> I128
+}
+
+priv fn MemoryState.find(s: MemoryState, key: Val) -> Option<u64> {
+    for i in 0..s.keys.len() { if s.plain(s.keys[i]) == s.plain(key) { return .Some(i) } }
+    .None
+}
+
+/// The host stores a key by its value, so both forms of a small u64 are one key.
+priv fn MemoryState.plain(s: MemoryState, v: Val) -> Val {
+    if v.tag() != TAG_U64_OBJECT { return v }
+    let n = s.wide[v.raw >> 32].bits().1
+    if n >> 56 == 0 { Val { raw: (n << 8) | TAG_U64_SMALL } } else { v }
+}
+
+/// A distinct address for tests. Contracts have no way to call this: it `needs` `Control`.
+pub fn Address.fake(n: u64) -> Address needs { Control } {
+    let _ = Control.event_count()
+    Address { raw: (n << 32) | TAG_ADDRESS_OBJECT }
+}
+
+/// The contract under test.
+priv const THIS: Address = Address { raw: (0xffff_ffff << 32) | TAG_ADDRESS_OBJECT }
+
+priv fn MemoryState.number(s: MemoryState, v: Val) -> I128 {
+    match v.tag() {
+        TAG_I128_OBJECT | TAG_U64_OBJECT => s.wide[v.raw >> 32]
+        TAG_U64_SMALL => I128.from_u64(v.raw >> 8)
+        _ => i128_from_small(v)
+    }
+}
+priv fn MemoryState.balance(s: MemoryState, a: Address) -> I128 {
+    for h in s.held { if h.0 == a { return h.1 } }
+    I128.zero()
+}
+priv fn MemoryState.set_balance(mut s: MemoryState, a: Address, amount: I128) {
+    s.held.retain { h => h.0 != a }
+    s.held.push((a, amount))
+}
+priv fn sure(r: Result<I128, Overflow>) -> I128 {
+    assert r.is_ok()
+    match r { .Ok(x) => x, .Err(_) => I128.zero() }
+}
+
+pub layer Memory: Read, Write, Auth, Events, Ledger, Calls, Structs, Ints, Control {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex(MemoryState {
+            keys: [], values: [], wide: [], structs: [], held: [], signed: [], events: [],
+        })
+    fn get(key: Val, _d: Durability) -> Option<Val> {
+        state.with_mutex(|mut s: MemoryState| -> Option<Val> {
+            if s.find(key) is .Some(i) { .Some(s.values[i]) } else { .None }
+        })
+    }
+    fn must_get(key: Val, _d: Durability) -> Val {
+        state.with_mutex(|mut s: MemoryState| -> Val {
+            let i = s.find(key)
+            assert i.is_some()
+            s.values[i ?? 0]
+        })
+    }
+    fn put(key: Val, value: Val, _d: Durability) {
+        state.with_mutex(|mut s: MemoryState| {
+            if s.find(key) is .Some(i) { s.values[i] = value } else { s.keys.push(key); s.values.push(value) }
+        })
+    }
+    fn keep_alive(_key: Val, _d: Durability, _threshold: u32, _extend_to: u32) {}
+    fn keep_instance_alive(_threshold: u32, _extend_to: u32) {}
+    fn check(a: Address) {
+        let ok = state.with_mutex(|mut s: MemoryState| -> bool { s.signed.contains(a) })
+        assert ok
+    }
+    fn publish(topics: [Val], data: Val) {
+        state.with_mutex(|mut s: MemoryState| { s.events.push(Event { topics: topics.to_vec(), data }) })
+    }
+    fn now() -> U64Val { U64Val.decode(state.with_mutex(|mut s: MemoryState| -> Val { s.now })) }
+    fn this() -> Address { THIS }
+    fn call(_contract: Address, func: Val, args: [Val]) -> Val {
+        assert func == TRANSFER && args.len() == 3
+        let (from, to) = (Address.decode(args[0]), Address.decode(args[1]))
+        state.with_mutex(|mut s: MemoryState| {
+            assert from == THIS || s.signed.contains(from)
+            let amount = s.number(args[2])
+            assert !amount.is_negative() && !s.balance(from).less_than(amount)
+            s.set_balance(from, sure(try s.balance(from).sub(amount)))
+            s.set_balance(to, sure(try s.balance(to).add(amount)))
+        })
+        Val.unit()
+    }
+    fn pack(names: str, values: [Val]) -> Val {
+        state.with_mutex(|mut s: MemoryState| -> Val {
+            s.structs.push((names.clone(), values.to_vec()))
+            Val { raw: ((s.structs.len() - 1) << 32) | TAG_MAP_OBJECT }
+        })
+    }
+    fn unpack(from: Val, names: str, mut values: [Val]) {
+        assert from.tag() == TAG_MAP_OBJECT
+        let found = state.with_mutex(|mut s: MemoryState| -> (str, Vec<Val>) { s.structs[from.raw >> 32].clone() })
+        assert found.0 == names && found.1.len() == values.len()
+        for i in 0..values.len() { values[i] = found.1[i] }
+    }
+    fn compare(a: Val, b: Val) -> i64 {
+        state.with_mutex(|mut s: MemoryState| -> i64 {
+            let (x, y) = (s.number(a), s.number(b))
+            if x.less_than(y) { -1 } else if x == y { 0 } else { 1 }
+        })
+    }
+    fn i128_new(hi: u64, lo: u64) -> Val {
+        state.with_mutex(|mut s: MemoryState| -> Val {
+            s.wide.push(I128.from_bits(hi, lo))
+            Val { raw: ((s.wide.len() - 1) << 32) | TAG_I128_OBJECT }
+        })
+    }
+    fn i128_hi(v: Val) -> u64 { state.with_mutex(|mut s: MemoryState| -> u64 { s.wide[v.raw >> 32].bits().0 }) }
+    fn i128_lo(v: Val) -> u64 { state.with_mutex(|mut s: MemoryState| -> u64 { s.wide[v.raw >> 32].bits().1 }) }
+    fn sign(a: Address) { state.with_mutex(|mut s: MemoryState| { s.signed.push(a) }) }
+    fn unsign_all() { state.with_mutex(|mut s: MemoryState| { s.signed.clear() }) }
+    fn event_count() -> u64 { state.with_mutex(|mut s: MemoryState| -> u64 { s.events.len() }) }
+    fn event(i: u64) -> Event { state.with_mutex(|mut s: MemoryState| -> Event { s.events[i].clone() }) }
+    fn set_time(t: U64Val) { state.with_mutex(|mut s: MemoryState| { s.now = t.to_val() }) }
+    fn u64_object(n: u64) -> Val {
+        state.with_mutex(|mut s: MemoryState| -> Val {
+            s.wide.push(I128.from_u64(n))
+            Val { raw: ((s.wide.len() - 1) << 32) | TAG_U64_OBJECT }
+        })
+    }
+    fn give(a: Address, amount: I128) { state.with_mutex(|mut s: MemoryState| { s.set_balance(a, amount) }) }
+    fn held_by(a: Address) -> I128 { state.with_mutex(|mut s: MemoryState| -> I128 { s.balance(a) }) }
+}

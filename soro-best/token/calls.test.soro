@@ -1,0 +1,84 @@
+// Ordinary calls of every public function, so that the spec is observed on real calls.
+// Copy to token.test.soro to run it. Nothing about the outcome is asserted here,
+// and `try` keeps a call that fails from failing the test, so only the `spec` can object.
+test "two users are paid and pay each other" {
+    mock auth
+    let alice = address(2)
+    let bob = address(3)
+    init(address(1))
+    _ = try mint(alice, 1000i128)
+    _ = try mint(bob, 500i128)
+    _ = try mint(alice, 7i128)
+    _ = try mint(bob, 0i128)
+    _ = try transfer(alice, bob, 300i128)
+    _ = try transfer(bob, alice, 1i128)
+    _ = try transfer(bob, alice, 0i128)
+    _ = try balance(alice)
+    _ = try balance(bob)
+    _ = try balance(address(4))
+    assert true
+}
+test "a self-transfer, the whole balance and a new account" {
+    mock auth
+    let alice = address(2)
+    let bob = address(3)
+    init(address(1))
+    _ = try mint(alice, 100i128)
+    _ = try transfer(alice, alice, 40i128)
+    _ = try transfer(alice, alice, 100i128)
+    _ = try transfer(alice, alice, 0i128)
+    _ = try transfer(alice, bob, 100i128)
+    _ = try transfer(alice, bob, 0i128)
+    _ = try transfer(address(5), address(6), 0i128)
+    _ = try balance(alice)
+    assert true
+}
+test "the admin holds and pays too" {
+    mock auth
+    let admin = address(1)
+    init(admin)
+    _ = try mint(admin, 50i128)
+    _ = try transfer(admin, address(2), 20i128)
+    _ = try transfer(address(2), admin, 5i128)
+    _ = try balance(admin)
+    assert true
+}
+test "large amounts" {
+    mock auth
+    let alice = address(2)
+    let bob = address(3)
+    init(address(1))
+    _ = try mint(alice, 170141183460469231731687303715884105727i128)
+    _ = try transfer(alice, bob, 18446744073709551616i128)
+    _ = try transfer(alice, alice, 1i128)
+    _ = try transfer(bob, alice, 18446744073709551616i128)
+    assert true
+}
+test "calls that should fail" {
+    mock auth
+    let alice = address(2)
+    let bob = address(3)
+    init(address(1))
+    _ = try mint(alice, 10i128)
+    _ = try mint(bob, 170141183460469231731687303715884105727i128)
+    _ = try mint(alice, -1i128)
+    _ = try mint(bob, 1i128)
+    _ = try transfer(alice, bob, -1i128)
+    _ = try transfer(alice, bob, 11i128)
+    _ = try transfer(alice, bob, 1i128)
+    _ = try transfer(alice, alice, 11i128)
+    _ = try transfer(address(4), alice, 1i128)
+    _ = try transfer(alice, address(4), 10i128)
+    assert true
+}
+test "calls without authorization" {
+    let alice = address(2)
+    mock auth
+    init(address(1))
+    _ = try mint(alice, 10i128)
+    deny auth
+    _ = try mint(alice, 1i128)
+    _ = try transfer(alice, address(3), 1i128)
+    _ = try balance(alice)
+    assert true
+}

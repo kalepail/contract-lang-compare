@@ -1,0 +1,95 @@
+/// Holds a buyer's tokens until they are released to the seller or refunded.
+contract Escrows {
+    use "stellar/token"
+
+    errors { BadAmount = 1, BadDeadline = 2, NotFound = 3, NotOpen = 4, TooEarly = 5 }
+
+    struct Escrow { amount: i128, buyer: Address, deadline: u64, seller: Address, state: u32 }
+
+    event Open('open') single { topic id: u64, amount: i128 }
+    event Release('release') single { topic id: u64, amount: i128 }
+    event Refund('refund') single { topic id: u64, amount: i128 }
+
+    const OPEN = 0
+    const PAID = 1
+    const REFUNDED = 2
+
+    // About 31 days of ledgers. One ledger less as the threshold renews an escrow in full on every write.
+    const TTL = 535_680
+    const ESCROW_THRESHOLD = 535_679
+    // The instance is shared by every call, so renew it at most about once a day.
+    const INSTANCE_THRESHOLD = 518_400
+
+    instance token_id: Address key 'token'
+    instance judge: Address key 'arbiter'
+    instance next_id: u64 key 'next'
+    persistent escrows[id: u64]: Escrow key id
+
+    init(token: Address, arbiter: Address) {
+        write token_id = token
+        write judge = arbiter
+    }
+
+    fn save(id: u64, escrow: Escrow) {
+        write escrows[id] = escrow
+        extend escrows[id] to TTL threshold ESCROW_THRESHOLD
+        extend instance to TTL threshold INSTANCE_THRESHOLD
+    }
+
+    view fn load_open(id: u64) -> Escrow {
+        let escrow = read escrows[id] else NotFound
+        check escrow.state == OPEN else NotOpen
+        return escrow
+    }
+
+    fn pay_seller(id: u64, escrow: Escrow) {
+        save(id, Escrow(state: PAID, ..escrow))
+        call Token(read token_id else trap).transfer(self, escrow.seller, escrow.amount)
+        emit Release(id, escrow.amount)
+    }
+
+    fn pay_buyer(id: u64, escrow: Escrow) {
+        save(id, Escrow(state: REFUNDED, ..escrow))
+        call Token(read token_id else trap).transfer(self, escrow.buyer, escrow.amount)
+        emit Refund(id, escrow.amount)
+    }
+
+    /// Moves `amount` tokens from the buyer to this contract and returns the new escrow's id.
+    pub fn open(buyer: Address, seller: Address, amount: i128, deadline: u64) -> u64 throws Error {
+        auth buyer
+        check amount > 0i128 else BadAmount
+        check deadline > ledger_timestamp else BadDeadline
+        let id = read next_id ?? 0u64
+        write next_id = id + 1u64
+        save(id, Escrow(amount: amount, buyer: buyer, deadline: deadline, seller: seller, state: OPEN))
+        call Token(read token_id else trap).transfer(buyer, self, amount)
+        emit Open(id, amount)
+        return id
+    }
+
+    /// The buyer pays the seller, at any time while the escrow is open.
+    pub fn release(id: u64) throws Error {
+        let escrow = load_open(id)
+        auth escrow.buyer
+        pay_seller(id, escrow)
+    }
+
+    /// Anyone returns the tokens to the buyer once the deadline has come.
+    pub fn refund(id: u64) throws Error {
+        let escrow = load_open(id)
+        check ledger_timestamp >= escrow.deadline else TooEarly
+        pay_buyer(id, escrow)
+    }
+
+    /// The arbiter pays the seller or the buyer, at any time while the escrow is open.
+    pub fn resolve(id: u64, to_seller: bool) throws Error {
+        let escrow = load_open(id)
+        auth (read judge else trap)
+        if to_seller { pay_seller(id, escrow) } else { pay_buyer(id, escrow) }
+    }
+
+    /// Reads one escrow.
+    pub view fn get(id: u64) -> Escrow throws Error {
+        return read escrows[id] else NotFound
+    }
+}

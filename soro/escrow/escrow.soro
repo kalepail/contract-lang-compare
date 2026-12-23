@@ -1,0 +1,119 @@
+/// Holds a buyer's tokens until they are released to the seller or refunded.
+contract EscrowContract {
+    use "stellar/token"
+
+    errors {
+        /// The amount isn't positive.
+        BadAmount = 1,
+        /// The deadline isn't in the future.
+        BadDeadline = 2,
+        /// No escrow has this id.
+        NotFound = 3,
+        /// The escrow was already paid out.
+        NotOpen = 4,
+        /// The deadline hasn't been reached.
+        TooEarly = 5
+    }
+
+    /// One escrow. `state` is 0 while open, 1 once the seller was paid, 2 once the buyer was refunded.
+    record Escrow {
+        amount: i128,
+        buyer: Address,
+        deadline: u64,
+        seller: Address,
+        state: u32
+    }
+
+    /// An escrow was opened and funded.
+    event Opened('open') single { topic id: u64, amount: i128 }
+    /// The seller was paid.
+    event Released('release') single { topic id: u64, amount: i128 }
+    /// The buyer was paid back.
+    event Refunded('refund') single { topic id: u64, amount: i128 }
+
+    const OPEN = 0
+    const RELEASED = 1
+    const REFUNDED = 2
+
+    // About 31 days of ledgers. Escrows are renewed in full on every write. The instance is shared by
+    // all calls, so it is only renewed once it has lost a day.
+    const TTL = 535_680
+    const INSTANCE_THRESHOLD = 518_400
+
+    instance token_id: Address key 'token'
+    instance judge: Address key 'arbiter'
+    instance next_id: u64
+    persistent escrows[id: u64]: Escrow key id
+
+    init(token: Address, arbiter: Address) {
+        write token_id = token
+        write judge = arbiter
+    }
+
+    /// Move `amount` tokens from the buyer to this contract. Returns the new escrow's id.
+    pub fn open(buyer: Address, seller: Address, amount: i128, deadline: u64) -> u64 throws Error {
+        check amount > 0i128 else BadAmount
+        check deadline > ledger_timestamp else BadDeadline
+        auth buyer
+        let id = read next_id ?? 0u64
+        write next_id = id + 1u64
+        save(id, Escrow(amount: amount, buyer: buyer, deadline: deadline, seller: seller, state: OPEN))
+        call Token(read token_id else trap).transfer(buyer, self, amount)
+        emit Opened(id, amount)
+        return id
+    }
+
+    /// Pay the seller. The buyer may do this at any time while the escrow is open.
+    pub fn release(id: u64) throws Error {
+        let escrow = open_escrow(id)
+        auth escrow.buyer
+        pay_seller(id, escrow)
+    }
+
+    /// Pay the buyer back. Anyone may do this once the deadline is reached.
+    pub fn refund(id: u64) throws Error {
+        let escrow = open_escrow(id)
+        check ledger_timestamp >= escrow.deadline else TooEarly
+        pay_buyer(id, escrow)
+    }
+
+    /// Pay the seller or the buyer. The arbiter may do this at any time while the escrow is open.
+    pub fn resolve(id: u64, to_seller: bool) throws Error {
+        let escrow = open_escrow(id)
+        auth (read judge else trap)
+        if to_seller { pay_seller(id, escrow) } else { pay_buyer(id, escrow) }
+    }
+
+    /// Read one escrow.
+    pub view fn get(id: u64) -> Escrow throws Error {
+        return read escrows[id] else NotFound
+    }
+
+    view fn open_escrow(id: u64) -> Escrow {
+        let escrow = read escrows[id] else NotFound
+        check escrow.state == OPEN else NotOpen
+        return escrow
+    }
+
+    fn pay_seller(id: u64, escrow: Escrow) {
+        settle(id, escrow, RELEASED, escrow.seller)
+        emit Released(id, escrow.amount)
+    }
+
+    fn pay_buyer(id: u64, escrow: Escrow) {
+        settle(id, escrow, REFUNDED, escrow.buyer)
+        emit Refunded(id, escrow.amount)
+    }
+
+    // The state is final before the token is called.
+    fn settle(id: u64, escrow: Escrow, state: u32, payee: Address) {
+        save(id, Escrow(state: state, ..escrow))
+        call Token(read token_id else trap).transfer(self, payee, escrow.amount)
+    }
+
+    fn save(id: u64, escrow: Escrow) {
+        write escrows[id] = escrow
+        extend escrows[id] to TTL threshold TTL
+        extend instance to TTL threshold INSTANCE_THRESHOLD
+    }
+}

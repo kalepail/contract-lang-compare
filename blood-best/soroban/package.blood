@@ -1,0 +1,11 @@
+Package {
+    name: "soroban"
+    version: "0.2.0"
+    caps: []
+    deps: [Dep { name: "uint", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["sb_*"]
+        common: Link { c_sources: ["abi/host.c"] }
+    }
+}

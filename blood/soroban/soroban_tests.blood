@@ -1,0 +1,69 @@
+namespace soroban
+
+priv fn same(got: Result<I128, Overflow>, want: Option<I128>) -> bool {
+    match got { .Ok(g) => want == .Some(g), .Err(_) => want is .None }
+}
+
+/// An independent oracle: do the sum in 32-bit limbs, sign-extended to 160 bits, and check the top.
+priv fn slow_sum(a: I128, b: I128, negate_b: bool) -> Option<I128> {
+    let carry: u64 = if negate_b { 1 } else { 0 }
+    let out: [u64; 5] = [0u64; 5]
+    for i in 0..5 {
+        let y = limb(b, i)
+        let sum = limb(a, i) + (if negate_b { y ^ 0xffff_ffff } else { y }) + carry
+        out[i] = sum & 0xffff_ffff
+        carry = sum >> 32
+    }
+    let want_top: u64 = if out[3] >> 31 == 1 { 0xffff_ffff } else { 0 }
+    if out[4] != want_top { return .None }
+    .Some(I128.from_bits(out[3] << 32 | out[2], out[1] << 32 | out[0]))
+}
+
+priv fn limb(x: I128, i: u64) -> u64 {
+    let (hi, lo) = x.bits()
+    match i {
+        0 => lo & 0xffff_ffff
+        1 => lo >> 32
+        2 => hi & 0xffff_ffff
+        3 => hi >> 32
+        _ => if x.is_negative() { 0xffff_ffff } else { 0 }
+    }
+}
+
+/// Half the draws sit next to a boundary, where carries and signs go wrong.
+priv fn edge(mut t: std.Tape) -> u64 {
+    let near = [0u64, std.u64.MAX, SIGN, SIGN - 1, SMALL_MAX, SMALL_MIN, SMALL_MAX + 1, SMALL_MIN - 1]
+    if t.pick(2) == 0 { t.draw<u64>() } else { near[t.pick(8)] }
+}
+
+test "i128 add and sub match the oracle, including every overflow" {
+    verify.property(seed: 1, trials: 20_000) { mut t =>
+        let a = I128.from_bits(edge(mut t), edge(mut t))
+        let b = I128.from_bits(edge(mut t), edge(mut t))
+        same(try a.add(b), slow_sum(a, b, false)) && same(try a.sub(b), slow_sum(a, b, true))
+    }
+}
+
+test "i128 order agrees with the sign of the difference" {
+    verify.property(seed: 2, trials: 20_000) { mut t =>
+        let a = I128.from_bits(edge(mut t), edge(mut t))
+        let b = I128.from_bits(edge(mut t), edge(mut t))
+        match slow_sum(a, b, true) {
+            .Some(d) => a.less_than(b) == d.is_negative()
+            .None => a.less_than(b) == a.is_negative()
+        }
+    }
+}
+
+test "i128 survives encoding, small or wide" {
+    verify.property(seed: 3, trials: 5_000) { mut t =>
+        let x = I128.from_bits(if t.pick(2) == 0 { 0 } else { edge(mut t) }, edge(mut t))
+        provide { Memory } { I128.decode(x.encode()) == x }
+    }
+}
+
+test "symbols use the host's packing" {
+    // From `symbol_short!` in soroban-sdk 30.0.0; the Rust harness checks more of these on chain.
+    assert Val.symbol("a").raw == (38 << 8) | 14
+    assert Val.symbol("_0").raw == (((1 << 6) | 2) << 8) | 14
+}

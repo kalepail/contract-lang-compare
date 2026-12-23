@@ -1,0 +1,78 @@
+/// Two pure functions.
+contract Calc {
+    errors {
+        /// A reserve or the amount isn't positive, or the fee is over 10000.
+        BadInput = 1,
+        /// A reserve or the amount is over 2^110.
+        TooBig = 2
+    }
+
+    const BPS = 10_000
+    const MAX = 1_298_074_214_633_706_907_132_624_082_305_024i128 // 2^110
+
+    /// The output of a constant-product swap, with the fee taken from the input. Rounds down.
+    pub view fn quote(reserve_in: i128, reserve_out: i128, amount_in: i128, fee_bps: u32) -> i128 throws Error {
+        check reserve_in > 0i128 && reserve_out > 0i128 && amount_in > 0i128 && fee_bps <= BPS else BadInput
+        check reserve_in <= MAX && reserve_out <= MAX && amount_in <= MAX else TooBig
+        // `net` and the divisor stay under 2^125. Only the product needs more than 128 bits.
+        let net = amount_in * wide(BPS - fee_bps)
+        return mul_div(net, reserve_out, reserve_in * wide(BPS) + net)
+    }
+
+    /// How many primes are at most `n`, by trial division.
+    pub view fn primes(n: u32) -> u32 {
+        return if n < 2 { 0 } else { repeat(n - 1, 0, count) }
+    }
+
+    // `i` counts from 0, so the candidate is `i + 2`.
+    view fn count(found: u32, i: u32) -> u32 {
+        let k = i + 2
+        return found + repeat_while(k, k, undecided, try_divisor)
+    }
+
+    // `state` is the candidate until it is decided: then 1 if it is prime, 0 if it isn't.
+    view fn undecided(state: u32, i: u32) -> bool { return state > 1 }
+
+    view fn try_divisor(k: u32, i: u32) -> u32 {
+        let d = i + 2
+        if d * d > k { return 1 }
+        return if k % d == 0 { 0 } else { k }
+    }
+
+    spec {
+        // net = amount_in * (10000 - fee_bps), divisor = reserve_in * 10000 + net.
+        // The result is the largest whole number whose product with the divisor fits in net * reserve_out.
+        quote(reserve_in, reserve_out, amount_in, fee_bps) {
+            ensures reserve_in > 0 && reserve_out > 0 && amount_in > 0
+            ensures fee_bps <= 10000
+            ensures reserve_in <= MAX && reserve_out <= MAX && amount_in <= MAX
+            ensures result >= 0
+            ensures result < reserve_out
+            ensures fee_bps != 10000 || result == 0
+            ensures result * (reserve_in * 10000 + amount_in * (10000 - fee_bps)) <= amount_in * (10000 - fee_bps) * reserve_out
+            ensures amount_in * (10000 - fee_bps) * reserve_out < (result + 1) * (reserve_in * 10000 + amount_in * (10000 - fee_bps))
+        }
+        // Exact up to 30, two larger known counts, and bounds that hold for every n: no even number but 2
+        // is prime, and above 3 only one number in three can be.
+        primes(n) {
+            ensures result == if n < 2 { 0 } else if n < 3 { 1 } else if n < 5 { 2 } else if n < 7 { 3 } else if n < 11 { 4 } else if n < 13 { 5 } else if n < 17 { 6 } else if n < 19 { 7 } else if n < 23 { 8 } else if n < 29 { 9 } else if n < 31 { 10 } else { result }
+            ensures n != 100 || result == 25
+            ensures n != 1000 || result == 168
+            ensures 2 * result <= n + 1
+            ensures 3 * result <= n + 5
+            ensures n < 31 || result >= 11
+        }
+
+        // A fee over 100% must fail.
+        rule needs_a_fee_in_range(reserve_in: i128, reserve_out: i128, amount_in: i128, fee_bps: u32) {
+            assume fee_bps > 10000
+            call quote(reserve_in, reserve_out, amount_in, fee_bps)
+            rejects
+        }
+        rule small_primes(n: u32) {
+            assume n <= 5
+            call primes(n)
+            assert result == if n < 2 { 0 } else if n == 2 { 1 } else if n < 5 { 2 } else { 3 }
+        }
+    }
+}

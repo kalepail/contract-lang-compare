@@ -1,0 +1,298 @@
+{
+ "release needs no signature": {
+  "rust": [
+   [
+    "        escrow.buyer.require_auth();\n",
+    ""
+   ]
+  ],
+  "soro": [
+   [
+    "        auth escrow.buyer\n",
+    ""
+   ]
+  ],
+  "blood": [
+   [
+    "    let _ = soroban.authorize(e.buyer)\n",
+    ""
+   ]
+  ]
+ },
+ "resolve needs no signature": {
+  "rust": [
+   [
+    "        arbiter.require_auth();\n",
+    ""
+   ]
+  ],
+  "soro": [
+   [
+    "        auth (read judge else trap)\n",
+    ""
+   ]
+  ],
+  "blood": [
+   [
+    "    let _ = soroban.authorize(soroban.Address.decode(soroban.Read.must_get(ARBITER, .Instance)))\n",
+    ""
+   ]
+  ]
+ },
+ "resolve is signed by the buyer, not the arbiter": {
+  "rust": [
+   [
+    "        arbiter.require_auth();\n",
+    "        let _ = arbiter;\n        escrow.buyer.require_auth();\n"
+   ]
+  ],
+  "soro": [
+   [
+    "auth (read judge else trap)",
+    "auth escrow.buyer"
+   ]
+  ],
+  "blood": [
+   [
+    "    let _ = soroban.authorize(soroban.Address.decode(soroban.Read.must_get(ARBITER, .Instance)))\n",
+    "    let _ = soroban.authorize(e.buyer)\n    let _ = soroban.Read.must_get(ARBITER, .Instance)\n"
+   ]
+  ]
+ },
+ "refund allowed one second early": {
+  "rust": [
+   [
+    "env.ledger().timestamp() < escrow.deadline",
+    "env.ledger().timestamp() + 1 < escrow.deadline"
+   ]
+  ],
+  "soro": [
+   [
+    "ledger_timestamp >= escrow.deadline",
+    "ledger_timestamp + 1u64 >= escrow.deadline"
+   ]
+  ],
+  "blood": [
+   [
+    "soroban.Ledger.now().less_than(e.deadline)",
+    "soroban.Ledger.now().next().less_than(e.deadline)"
+   ]
+  ]
+ },
+ "open accepts a deadline of right now": {
+  "rust": [
+   [
+    "deadline <= env.ledger().timestamp()",
+    "deadline < env.ledger().timestamp()"
+   ]
+  ],
+  "soro": [
+   [
+    "deadline > ledger_timestamp",
+    "deadline >= ledger_timestamp"
+   ]
+  ],
+  "blood": [
+   [
+    "!soroban.Ledger.now().less_than(deadline)",
+    "deadline.less_than(soroban.Ledger.now())"
+   ]
+  ]
+ },
+ "open accepts a zero amount": {
+  "rust": [
+   [
+    "if amount <= 0 {",
+    "if amount < 0 {"
+   ]
+  ],
+  "soro": [
+   [
+    "check amount > 0i128",
+    "check amount >= 0i128"
+   ]
+  ],
+  "blood": [
+   [
+    "!amount.is_positive()",
+    "(!amount.is_positive() && amount.to_val() != soroban.I128Val.decode(soroban.I128.zero().encode()).to_val())"
+   ]
+  ]
+ },
+ "a paid escrow stays open, so it pays twice": {
+  "rust": [
+   [
+    "    escrow.state = if to_seller { RELEASED } else { REFUNDED };\n    save(env, id, &escrow);\n",
+    "    let _ = (RELEASED, REFUNDED, &mut escrow);\n"
+   ]
+  ],
+  "soro": [
+   [
+    "        save(id, Escrow(state: state, ..escrow))\n",
+    "        save(id, Escrow(state: OPEN, ..escrow))\n"
+   ]
+  ],
+  "blood": [
+   [
+    "save(id, Escrow { state, ..e })",
+    "let _ = state\n    save(id, Escrow { state: IS_OPEN, ..e })"
+   ]
+  ]
+ },
+ "closed escrows aren't rejected": {
+  "rust": [
+   [
+    "    if escrow.state != OPEN {\n        return Err(Error::NotOpen);\n    }\n",
+    ""
+   ]
+  ],
+  "soro": [
+   [
+    "        check escrow.state == OPEN else NotOpen\n",
+    ""
+   ]
+  ],
+  "blood": [
+   [
+    "    if e.state != IS_OPEN { fail .NotOpen }\n",
+    ""
+   ]
+  ]
+ },
+ "resolve pays the wrong side": {
+  "rust": [
+   [
+    "pay_out(&env, id, escrow, to_seller);",
+    "pay_out(&env, id, escrow, !to_seller);"
+   ]
+  ],
+  "soro": [
+   [
+    "if to_seller { pay_seller(id, escrow) } else { pay_buyer(id, escrow) }",
+    "if to_seller { pay_buyer(id, escrow) } else { pay_seller(id, escrow) }"
+   ]
+  ],
+  "blood": [
+   [
+    "pay_out(id, e, to_seller)\n",
+    "pay_out(id, e, !to_seller)\n"
+   ]
+  ]
+ },
+ "the id counter never advances": {
+  "rust": [
+   [
+    "set(&NEXT_ID, &(id + 1))",
+    "set(&NEXT_ID, &id)"
+   ]
+  ],
+  "soro": [
+   [
+    "write next_id = id + 1u64",
+    "write next_id = id"
+   ]
+  ],
+  "blood": [
+   [
+    "id.next().to_val()",
+    "id.to_val()"
+   ]
+  ]
+ },
+ "buyer and seller are swapped when stored": {
+  "rust": [
+   [
+    "Escrow { amount, buyer, deadline, seller, state: OPEN }",
+    "Escrow { amount, buyer: seller, deadline, seller: buyer.clone(), state: OPEN }"
+   ],
+   [
+    "transfer(&escrow.buyer, &env",
+    "transfer(&buyer, &env"
+   ]
+  ],
+  "soro": [
+   [
+    "buyer: buyer, deadline: deadline, seller: seller",
+    "buyer: seller, deadline: deadline, seller: buyer"
+   ]
+  ],
+  "blood": [
+   [
+    "Escrow { amount, buyer, deadline, seller, state: IS_OPEN }",
+    "Escrow { amount, buyer: seller, deadline, seller: buyer, state: IS_OPEN }"
+   ]
+  ]
+ },
+ "escrow lifetime is never extended": {
+  "rust": [
+   [
+    "    escrows.extend_ttl(&id, LIFETIME, LIFETIME);\n",
+    ""
+   ]
+  ],
+  "soro": [
+   [
+    "        extend escrows[id] to TTL threshold TTL\n",
+    ""
+   ]
+  ],
+  "blood": [
+   [
+    "    soroban.Write.keep_alive(id.to_val(), .Persistent, LIFETIME, LIFETIME)\n",
+    ""
+   ]
+  ]
+ },
+ "escrows kept in temporary storage": {
+  "rust": [
+   [
+    "let escrows = env.storage().persistent();",
+    "let escrows = env.storage().temporary();"
+   ],
+   [
+    "env.storage().persistent().get(&id).ok_or",
+    "env.storage().temporary().get(&id).ok_or"
+   ]
+  ],
+  "soro": [
+   [
+    "persistent escrows[",
+    "temporary escrows["
+   ]
+  ],
+  "blood": [
+   [
+    "put(id.to_val(), e.encode(), .Persistent)",
+    "put(id.to_val(), e.encode(), .Temporary)"
+   ],
+   [
+    "keep_alive(id.to_val(), .Persistent",
+    "keep_alive(id.to_val(), .Temporary"
+   ],
+   [
+    "must_get(id.to_val(), .Persistent)",
+    "must_get(id.to_val(), .Temporary)"
+   ]
+  ]
+ },
+ "a refund is announced as a release": {
+  "rust": [
+   [
+    "        Refund { id, amount }.publish(env);",
+    "        Release { id, amount }.publish(env);"
+   ]
+  ],
+  "soro": [
+   [
+    "emit Refunded(id, escrow.amount)",
+    "emit Released(id, escrow.amount)"
+   ]
+  ],
+  "blood": [
+   [
+    "(e.buyer, BUYER_REFUNDED, REFUND)",
+    "(e.buyer, BUYER_REFUNDED, RELEASE)"
+   ]
+  ]
+ }
+}

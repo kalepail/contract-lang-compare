@@ -1,0 +1,79 @@
+/// A minimal token: an admin mints, holders transfer, anyone reads.
+namespace token
+
+@derive(Copy, Eq, Show)
+pub enum Error { NegativeAmount, InsufficientBalance, Overflow }
+
+pub fn Error.code(e: Error) -> u32 {
+    match e { .NegativeAmount => 1, .InsufficientBalance => 2, .Overflow => 3 }
+}
+
+/// About 30 and 31 days of 5-second ledgers.
+priv const TTL_THRESHOLD: u32 = 518_400
+priv const TTL_EXTEND_TO: u32 = 535_680
+
+/// Evaluated at compile time, so no string code reaches the wasm. A bad symbol is NOT a build
+/// error, though: it traps when used, so a test has to reach each of these.
+priv const ADMIN: soroban.Val = soroban.Val.symbol("admin")
+priv const MINT: soroban.Val = soroban.Val.symbol("mint")
+priv const TRANSFER: soroban.Val = soroban.Val.symbol("transfer")
+
+/// The host runs this once, when the contract is created.
+pub fn init(admin: soroban.Address) needs { soroban.Write } {
+    soroban.Write.put(ADMIN, soroban.Val.from_address(admin), .Instance)
+}
+
+priv fn admin() -> soroban.Address needs { soroban.Read } {
+    // `init` always runs first, so a missing admin is a broken deployment: decoding unit traps.
+    soroban.Address.decode(soroban.Read.get(ADMIN, .Instance) ?? soroban.Val.unit())
+}
+
+/// `needs { Read, Ints }`: the compiler guarantees that reading a balance changes nothing.
+pub fn balance(of: soroban.Address) -> soroban.I128 needs { soroban.Read, soroban.Ints } {
+    match soroban.Read.get(soroban.Val.from_address(of), .Persistent) {
+        .Some(v) => soroban.I128.decode(v)
+        .None => soroban.I128.zero()
+    }
+}
+
+priv fn set_balance(of: soroban.Address, amount: soroban.I128) needs { soroban.Write, soroban.Ints } {
+    let key = soroban.Val.from_address(of)
+    soroban.Write.put(key, amount.encode(), .Persistent)
+    soroban.Write.keep_alive(key, .Persistent, TTL_THRESHOLD, TTL_EXTEND_TO)
+}
+
+priv fn credit(to: soroban.Address, amount: soroban.I128)
+    needs { soroban.Read, soroban.Write, soroban.Ints } fails { Error } {
+    let next = try { balance(to).add(amount)? } catch { soroban.Overflow {} => fail .Overflow }
+    set_balance(to, next)
+}
+
+/// Takes `Authorized`, not `Address`: nobody can be debited without having signed.
+priv fn debit(from: soroban.Authorized, amount: soroban.I128)
+    needs { soroban.Read, soroban.Write, soroban.Ints } fails { Error } {
+    let held = balance(from.address())
+    if held.less_than(amount) { fail .InsufficientBalance }
+    let next = try { held.sub(amount)? } catch { soroban.Overflow {} => fail .Overflow }
+    set_balance(from.address(), next)
+}
+
+pub fn mint(to: soroban.Address, amount: soroban.I128)
+    needs { soroban.Read, soroban.Write, soroban.Auth, soroban.Events, soroban.Ints } fails { Error } {
+    let _ = soroban.authorize(admin())
+    if amount.is_negative() { fail .NegativeAmount }
+    credit(to, amount)?
+    soroban.Write.keep_instance_alive(TTL_THRESHOLD, TTL_EXTEND_TO)
+    soroban.Events.publish([MINT, soroban.Val.from_address(to)], amount.encode())
+}
+
+pub fn transfer(from: soroban.Address, to: soroban.Address, amount: soroban.I128)
+    needs { soroban.Read, soroban.Write, soroban.Auth, soroban.Events, soroban.Ints } fails { Error } {
+    let sender = soroban.authorize(from)
+    if amount.is_negative() { fail .NegativeAmount }
+    debit(sender, amount)?
+    credit(to, amount)?
+    soroban.Write.keep_instance_alive(TTL_THRESHOLD, TTL_EXTEND_TO)
+    soroban.Events.publish(
+        [TRANSFER, soroban.Val.from_address(from), soroban.Val.from_address(to)],
+        amount.encode())
+}

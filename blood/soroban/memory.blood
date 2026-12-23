@@ -1,0 +1,62 @@
+/// An in-memory host for tests: the same five services with no network, wasm or Rust involved.
+namespace soroban
+
+pub struct MemoryState {
+    priv keys: Vec<Val>
+    priv values: Vec<Val>
+    priv wide: Vec<I128>
+    priv signed: Vec<Address>
+    priv events: u64 = 0
+}
+
+/// What a test may do that a contract may not.
+pub service Control {
+    /// Makes `a` sign the calls that follow.
+    fn sign(a: Address)
+    fn unsign_all()
+    fn event_count() -> u64
+}
+
+priv fn MemoryState.find(s: MemoryState, key: Val) -> Option<u64> {
+    for i in 0..s.keys.len() { if s.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// A distinct address for tests. Contracts have no way to call this: it `needs` `Control`.
+pub fn Address.fake(n: u64) -> Address needs { Control } {
+    let _ = Control.event_count()
+    Address { raw: (n << 32) | TAG_ADDRESS_OBJECT }
+}
+
+pub layer Memory: Read, Write, Auth, Events, Ints, Control {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex(MemoryState { keys: [], values: [], wide: [], signed: [] })
+    fn get(key: Val, _d: Durability) -> Option<Val> {
+        state.with_mutex(|mut s: MemoryState| -> Option<Val> {
+            if s.find(key) is .Some(i) { .Some(s.values[i]) } else { .None }
+        })
+    }
+    fn put(key: Val, value: Val, _d: Durability) {
+        state.with_mutex(|mut s: MemoryState| {
+            if s.find(key) is .Some(i) { s.values[i] = value } else { s.keys.push(key); s.values.push(value) }
+        })
+    }
+    fn keep_alive(_key: Val, _d: Durability, _threshold: u32, _extend_to: u32) {}
+    fn keep_instance_alive(_threshold: u32, _extend_to: u32) {}
+    fn check(a: Address) {
+        let ok = state.with_mutex(|mut s: MemoryState| -> bool { s.signed.contains(a) })
+        assert ok
+    }
+    fn publish(_topics: [Val], _data: Val) { state.with_mutex(|mut s: MemoryState| { s.events += 1 }) }
+    fn i128_new(hi: u64, lo: u64) -> Val {
+        state.with_mutex(|mut s: MemoryState| -> Val {
+            s.wide.push(I128.from_bits(hi, lo))
+            Val { raw: ((s.wide.len() - 1) << 32) | TAG_I128_OBJECT }
+        })
+    }
+    fn i128_hi(v: Val) -> u64 { state.with_mutex(|mut s: MemoryState| -> u64 { s.wide[v.raw >> 32].bits().0 }) }
+    fn i128_lo(v: Val) -> u64 { state.with_mutex(|mut s: MemoryState| -> u64 { s.wide[v.raw >> 32].bits().1 }) }
+    fn sign(a: Address) { state.with_mutex(|mut s: MemoryState| { s.signed.push(a) }) }
+    fn unsign_all() { state.with_mutex(|mut s: MemoryState| { s.signed.clear() }) }
+    fn event_count() -> u64 { state.with_mutex(|mut s: MemoryState| -> u64 { s.events }) }
+}

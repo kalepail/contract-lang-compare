@@ -1,0 +1,42 @@
+/// The wasm boundary: decode arguments, wire the real host, turn a failure into an error value.
+namespace escrow
+
+priv fn address(raw: u64) -> soroban.Address { soroban.Address.decode(soroban.Val.from_raw(raw)) }
+
+priv fn number(raw: u64) -> soroban.U64Val { soroban.U64Val.decode(soroban.Val.from_raw(raw)) }
+
+priv fn answer(r: Result<soroban.Val, Error>) -> u64 {
+    match r { .Ok(v) => v.to_raw(), .Err(e) => soroban.Val.from_error(e.code()).to_raw() }
+}
+
+priv fn done(move r: Result<(), Error>) -> u64 { answer(r.map { move _ => soroban.Val.unit() }) }
+
+@export("__constructor")
+pub fn export_constructor(token: u64, arbiter: u64) -> u64 {
+    provide { soroban.Host } { init(address(token), address(arbiter)) }
+    soroban.Val.unit().to_raw()
+}
+
+/// Not `open`: Blood's runtime has that name. `tools/spec.py` exports this as `open`.
+@export("escrow_open")
+pub fn export_open(buyer: u64, seller: u64, amount: u64, deadline: u64) -> u64 {
+    let amount = soroban.I128Val.decode(soroban.Val.from_raw(amount))
+    provide { soroban.Host } {
+        answer((try open(address(buyer), address(seller), amount, number(deadline))).map { move id => id.to_val() })
+    }
+}
+
+@export("release")
+pub fn export_release(id: u64) -> u64 { provide { soroban.Host } { done(try release(number(id))) } }
+
+@export("refund")
+pub fn export_refund(id: u64) -> u64 { provide { soroban.Host } { done(try refund(number(id))) } }
+
+@export("resolve")
+pub fn export_resolve(id: u64, to_seller: u64) -> u64 {
+    let to_seller = soroban.Val.from_raw(to_seller).to_bool()
+    provide { soroban.Host } { done(try resolve(number(id), to_seller)) }
+}
+
+@export("get")
+pub fn export_get(id: u64) -> u64 { provide { soroban.Host } { answer(try get(number(id))) } }

@@ -1,0 +1,79 @@
+/// A minimal token: an admin mints, holders transfer, anyone reads.
+namespace token
+
+@derive(Copy, Eq, Show)
+pub enum Error { NegativeAmount, InsufficientBalance, Overflow }
+
+pub fn Error.code(e: Error) -> u32 {
+    match e { .NegativeAmount => 1, .InsufficientBalance => 2, .Overflow => 3 }
+}
+
+/// Roles, so that the compiler can tell addresses apart.
+@derive(Copy)
+pub struct Admin {}
+@derive(Copy)
+pub struct Holder {}
+
+/// About 31 days of 5-second ledgers.
+priv const MONTH: u32 = 535_680
+
+/// Symbols are packed while compiling. A bad one isn't a build error: it traps when used, so test each.
+priv const ADMIN: soroban.Instance<soroban.Address<Admin>> =
+    soroban.Instance { key: soroban.Val.symbol("admin"), lifetime: MONTH }
+priv const BALANCES: soroban.Persistent<soroban.Address<Holder>, soroban.Amount> =
+    soroban.Persistent { lifetime: MONTH }
+
+priv const MINT: soroban.Val = soroban.Val.symbol("mint")
+priv const TRANSFER: soroban.Val = soroban.Val.symbol("transfer")
+
+/// Tokens on their way from one place to another. Being `linear`, they can't be lost or used twice:
+/// whoever holds some must deposit them.
+pub linear struct Funds { priv amount: soroban.Amount }
+
+/// The host runs this once, when the contract is created.
+pub fn init(admin: soroban.Address<Admin>) needs { soroban.Change } {
+    ADMIN.set(soroban.Permit.constructor(), admin)
+}
+
+pub fn balance(of: soroban.Address<Holder>) -> soroban.Amount needs { soroban.View } {
+    BALANCES.get(of) ?? soroban.Amount.zero()
+}
+
+/// New tokens. Only the admin's signature makes any.
+priv fn issue(_by: soroban.Authorized<Admin>, amount: soroban.Amount) -> Funds { Funds { amount } }
+
+/// Takes `Authorized`, not `Address`: nobody loses tokens without having signed.
+priv fn withdraw(from: soroban.Authorized<Holder>, amount: soroban.Amount) -> Funds
+    needs { soroban.Change } fails { Error } {
+    let (held, slot) = BALANCES.edit(from.address())
+    let left = try { (held ?? soroban.Amount.zero()).minus(amount)? } catch {
+        soroban.Insufficient {} => { slot.keep(); fail .InsufficientBalance }
+    }
+    slot.save(from.permit(), left)
+    Funds { amount }
+}
+
+priv fn deposit(by: soroban.Permit, move funds: Funds, to: soroban.Address<Holder>)
+    needs { soroban.Change } fails { Error } {
+    let Funds { amount } = move funds
+    let (held, slot) = BALANCES.edit(to)
+    let total = try { (held ?? soroban.Amount.zero()).plus(amount)? } catch {
+        soroban.Overflow {} => { slot.keep(); fail .Overflow }
+    }
+    slot.save(by, total)
+}
+
+pub fn mint(to: soroban.Address<Holder>, asked: soroban.Unchecked) needs { soroban.Change } fails { Error } {
+    let admin = ADMIN.get().authorize()
+    let amount = asked.amount() ?? fail .NegativeAmount
+    deposit(admin.permit(), issue(admin, amount), to)?
+    soroban.publish([MINT, to.to_val()], amount.to_val())
+}
+
+pub fn transfer(from: soroban.Address<Holder>, to: soroban.Address<Holder>, asked: soroban.Unchecked)
+    needs { soroban.Change } fails { Error } {
+    let sender = from.authorize()
+    let amount = asked.amount() ?? fail .NegativeAmount
+    deposit(sender.permit(), withdraw(sender, amount)?, to)?
+    soroban.publish([TRANSFER, from.to_val(), to.to_val()], amount.to_val())
+}

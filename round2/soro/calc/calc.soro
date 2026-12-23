@@ -1,0 +1,35 @@
+/// Two pure functions: a constant-product swap quote and a prime count.
+contract Calc {
+    errors { BadInput = 1, TooBig = 2 }
+
+    const BPS = 10_000
+    const WIDE_BPS = 10_000i128
+    // 2^110. It keeps every i128 below under 2^125; only the product in `mul_div` needs 256 bits.
+    const LIMIT = 1298074214633706907132624082305024i128
+
+    /// The output of a constant-product swap, rounded down, with the fee taken from the input.
+    pub view fn quote(reserve_in: i128, reserve_out: i128, amount_in: i128, fee_bps: u32) -> i128 throws Error {
+        check reserve_in > 0i128 && reserve_out > 0i128 && amount_in > 0i128 && fee_bps <= BPS else BadInput
+        check reserve_in <= LIMIT && reserve_out <= LIMIT && amount_in <= LIMIT else TooBig
+        let net = amount_in * wide(BPS - fee_bps)
+        return mul_div(net, reserve_out, reserve_in * WIDE_BPS + net)
+    }
+
+    // Trial division of k by d = i + 2. The accumulator is k, or 0 once a divisor was found,
+    // which also ends the search because no d * d is at most 0.
+    view fn in_range(k: u32, i: u32) -> bool {
+        let d = i + 2
+        return d * d <= k
+    }
+    view fn try_divisor(k: u32, i: u32) -> u32 { return if k % (i + 2) == 0 { 0 } else { k } }
+
+    view fn count_prime(count: u32, i: u32) -> u32 {
+        // 65,534 steps reach d = 65,535, the largest d whose square fits in u32.
+        return if repeat_while(65_534, i + 2, in_range, try_divisor) == 0 { count } else { count + 1 }
+    }
+
+    /// How many primes are at most `n`, by trial division.
+    pub view fn primes(n: u32) -> u32 {
+        return if n < 2 { 0 } else { repeat(n - 1, 0, count_prime) }
+    }
+}

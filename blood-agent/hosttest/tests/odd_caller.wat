@@ -1,0 +1,20 @@
+;; Built with wat2wasm, plus the `contractenvmetav0` section that the host asks for (protocol 30).
+;; Calls `target.fn(args)` with small numbers encoded as host objects, which the SDK never does.
+(module
+  (import "i" "_" (func $u64 (param i64) (result i64)))
+  (import "i" "6" (func $i128 (param i64 i64) (result i64)))
+  (import "v" "_" (func $vec (result i64)))
+  (import "v" "6" (func $push (param i64 i64) (result i64)))
+  (import "d" "_" (func $call (param i64 i64 i64) (result i64)))
+  (memory (export "memory") 1)
+  ;; (target, name, id: u32) -> target.name(id as u64 object)
+  (func (export "by_id") (param $t i64) (param $f i64) (param $id i64) (result i64)
+    (call $call (local.get $t) (local.get $f)
+      (call $push (call $vec) (call $u64 (i64.shr_u (local.get $id) (i64.const 32))))))
+  ;; (target, name, buyer, seller, amount: u32) -> target.name(buyer, seller, amount object, 5000 object)
+  (func (export "open") (param $t i64) (param $f i64) (param $b i64) (param $s i64) (param $n i64) (result i64)
+    (call $call (local.get $t) (local.get $f)
+      (call $push (call $push (call $push (call $push (call $vec) (local.get $b)) (local.get $s))
+        (call $i128 (i64.const 0) (i64.shr_u (local.get $n) (i64.const 32))))
+        (call $u64 (i64.const 5000)))))
+)

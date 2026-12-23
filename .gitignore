@@ -1,0 +1,8 @@
+target/
+.blood/
+out/
+*.log
+test_snapshots/
+__pycache__/
+.DS_Store
+page/

@@ -1,0 +1,113 @@
+/// What a contract may ask the host for, split so that a signature shows what it can do.
+/// A function that `needs { Read }` can't write storage, and the compiler checks that.
+namespace soroban
+
+@derive(Copy, Eq, Show)
+pub enum Durability { Temporary, Persistent, Instance }
+
+pub service Read {
+    fn get(key: Val, d: Durability) -> Option<Val>
+    /// For an entry that is always there: one host call instead of two. Traps if it isn't.
+    fn must_get(key: Val, d: Durability) -> Val
+}
+pub service Write {
+    fn put(key: Val, value: Val, d: Durability)
+    /// Once the entry has under `threshold` ledgers left, extends it to `extend_to`.
+    fn keep_alive(key: Val, d: Durability, threshold: u32, extend_to: u32)
+    fn keep_instance_alive(threshold: u32, extend_to: u32)
+}
+pub service Auth {
+    fn check(a: Address)
+}
+pub service Events {
+    fn publish(topics: [Val], data: Val)
+}
+pub service Ledger {
+    /// The ledger's close time, in seconds since 1970.
+    fn now() -> U64Val
+}
+pub service Calls {
+    /// Runs `func` on another contract. If it fails, this call fails too.
+    fn call(contract: Address, func: Val, args: [Val]) -> Val
+    /// This contract's own address.
+    fn this() -> Address
+}
+/// A Soroban struct is a host map from field names to values. `names` holds the field names,
+/// sorted, with commas between them. Both functions trap if they don't match the values one to one.
+pub service Structs {
+    fn pack(names: str, values: [Val]) -> Val
+    fn unpack(from: Val, names: str, mut values: [Val])
+}
+/// Host objects for integers too wide for a `Val`. No authority, so it's safe to need anywhere.
+pub service Ints {
+    fn i128_new(hi: u64, lo: u64) -> Val
+    fn i128_hi(v: Val) -> u64
+    fn i128_lo(v: Val) -> u64
+    /// Compares two numbers of one type, at least one of them an object: -1, 0 or 1.
+    fn compare(a: Val, b: Val) -> i64
+}
+
+/// Proof that `who` authorized this call. Only `authorize` makes one, so a function that takes an
+/// `Authorized` can't be reached without the check.
+@derive(Copy)
+pub struct Authorized { priv who: Address }
+
+pub fn authorize(a: Address) -> Authorized needs { Auth } {
+    Auth.check(a)
+    Authorized { who: a }
+}
+pub fn Authorized.address(p: Authorized) -> Address { p.who }
+
+/// Plain `u64`s on purpose. Blood passes a `@repr(transparent)` struct with a `priv` field as a C
+/// pointer, so on wasm32 `Val` would become an `i32` and lose half its bits. The linker only warns
+/// about that; `tools/wasm-ld.sh` makes it an error.
+priv extern service Sys {
+    fn has(k: u64, t: u64) -> u64 = "sb_has"
+    fn get(k: u64, t: u64) -> u64 = "sb_get"
+    fn put(k: u64, v: u64, t: u64) -> u64 = "sb_put"
+    fn extend_data_ttl(k: u64, t: u64, threshold: u64, extend_to: u64) -> u64 = "sb_extend_data_ttl"
+    fn extend_instance_ttl(threshold: u64, extend_to: u64) -> u64 = "sb_extend_instance_ttl"
+    fn require_auth(a: u64) -> u64 = "sb_require_auth"
+    fn contract_event(topics: u64, data: u64) -> u64 = "sb_contract_event"
+    fn vec_of(items: [Val]) -> u64 = "sb_vec_of"
+    fn struct_pack(names: [u8], values: [Val]) -> u64 = "sb_struct_pack"
+    fn struct_unpack(from: u64, names: [u8], mut values: [Val]) -> u64 = "sb_struct_unpack"
+    fn ledger_timestamp() -> u64 = "sb_ledger_timestamp"
+    fn call(contract: u64, func: u64, args: u64) -> u64 = "sb_call"
+    fn current_address() -> u64 = "sb_current_address"
+    fn i128_new(hi: u64, lo: u64) -> u64 = "sb_i128_new"
+    fn i128_hi(v: u64) -> u64 = "sb_i128_hi"
+    fn i128_lo(v: u64) -> u64 = "sb_i128_lo"
+    fn compare(a: u64, b: u64) -> i64 = "sb_compare"
+}
+
+priv fn Durability.code(d: Durability) -> u64 {
+    match d { .Temporary => 0, .Persistent => 1, .Instance => 2 }
+}
+
+pub layer Host: Read, Write, Auth, Events, Ledger, Calls, Structs, Ints needs { Sys } {
+    fn get(key: Val, d: Durability) -> Option<Val> {
+        if Sys.has(key.raw, d.code()) == 1 { .Some(Val { raw: Sys.get(key.raw, d.code()) }) } else { .None }
+    }
+    fn must_get(key: Val, d: Durability) -> Val { Val { raw: Sys.get(key.raw, d.code()) } }
+    fn put(key: Val, value: Val, d: Durability) { let _ = Sys.put(key.raw, value.raw, d.code()) }
+    fn keep_alive(key: Val, d: Durability, threshold: u32, extend_to: u32) {
+        let _ = Sys.extend_data_ttl(key.raw, d.code(), Val.from_u32(threshold).raw, Val.from_u32(extend_to).raw)
+    }
+    fn keep_instance_alive(threshold: u32, extend_to: u32) {
+        let _ = Sys.extend_instance_ttl(Val.from_u32(threshold).raw, Val.from_u32(extend_to).raw)
+    }
+    fn check(a: Address) { let _ = Sys.require_auth(a.raw) }
+    fn publish(topics: [Val], data: Val) { let _ = Sys.contract_event(Sys.vec_of(topics), data.raw) }
+    fn now() -> U64Val { U64Val.decode(Val { raw: Sys.ledger_timestamp() }) }
+    fn call(contract: Address, func: Val, args: [Val]) -> Val {
+        Val { raw: Sys.call(contract.raw, func.raw, Sys.vec_of(args)) }
+    }
+    fn this() -> Address { Address { raw: Sys.current_address() } }
+    fn pack(names: str, values: [Val]) -> Val { Val { raw: Sys.struct_pack(names, values) } }
+    fn unpack(from: Val, names: str, mut values: [Val]) { let _ = Sys.struct_unpack(from.raw, names, mut values) }
+    fn i128_new(hi: u64, lo: u64) -> Val { Val { raw: Sys.i128_new(hi, lo) } }
+    fn i128_hi(v: Val) -> u64 { Sys.i128_hi(v.raw) }
+    fn i128_lo(v: Val) -> u64 { Sys.i128_lo(v.raw) }
+    fn compare(a: Val, b: Val) -> i64 { Sys.compare(a.raw, b.raw) }
+}

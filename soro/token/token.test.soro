@@ -1,0 +1,42 @@
+test "mint then transfer moves the money, signed and announced" {
+    let admin = address(1)
+    let ann = address(2)
+    let bob = address(3)
+    init(admin)
+    mock auth
+    mint(ann, 100i128)
+    assert auths == [admin authorizes self.mint(ann, 100i128)]
+    transfer(ann, bob, 30i128)
+    assert auths == [ann authorizes self.transfer(ann, bob, 30i128)]
+    assert events == [event(self, ['transfer', ann, bob], 30i128)]
+    assert balance(ann) == 70i128
+    assert balance(bob) == 30i128
+}
+
+test "overdraft, negative amount and overflow are numbered errors" {
+    init(address(1))
+    mock auth
+    mint(address(2), 10i128)
+    assert transfer(address(2), address(3), 11i128) fails InsufficientBalance
+    assert transfer(address(2), address(3), -1i128) fails NegativeAmount
+    assert mint(address(2), 170141183460469231731687303715884105727i128) fails Overflow
+    assert balance(address(2)) == 10i128
+}
+
+test "nobody mints or transfers without signing" {
+    init(address(1))
+    deny auth
+    assert fails(mint(address(2), 1i128)) != unit
+    assert fails(transfer(address(2), address(3), 0i128)) != unit
+}
+
+test "transfers conserve money" (a: Address, b: Address, held: i128, sent: i128) {
+    assume a != b
+    assume held >= 0i128 && sent >= 0i128 && sent <= held
+    init(address(1))
+    mock auth
+    mint(a, held)
+    transfer(a, b, sent)
+    assert balance(a) == held - sent
+    assert balance(b) == sent
+}

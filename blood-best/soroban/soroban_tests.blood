@@ -1,0 +1,112 @@
+namespace soroban
+
+@derive(Copy)
+priv struct Owner {}
+
+priv const NOTES: Persistent<Address<Owner>, u32> = Persistent { lifetime: 100_000 }
+priv const COUNT: Instance<U64> = Instance { key: Val.symbol("count"), lifetime: 100_000 }
+
+priv fn big(hi: u64, lo: u64) -> I128 { I128.from_bits(hi, lo) }
+
+/// `x` as a contract would receive it: small if it fits, or else an object.
+priv fn sent(x: I128) -> Unchecked needs { Objects } { Unchecked.from_val(x.encode()) }
+
+test "an amount is checked in both forms, small and object" {
+    provide { Memory } {
+        for x in [I128.zero(), I128.from_u64(1), big(0, std.u64.MAX), big(std.u64.MAX, std.u64.MAX), big(1 << 63, 0)] {
+            for form in [sent(x), Unchecked.fake(x)] {
+                assert form.amount().is_some() == !x.is_negative()
+                assert form.positive().is_some() == x.is_positive()
+            }
+        }
+    }
+}
+
+test "amount arithmetic stops at zero and at the largest i128" {
+    provide { Memory } {
+        let max = sent(big(0x7fff_ffff_ffff_ffff, std.u64.MAX)).amount() ?? Amount.zero()
+        let one = sent(I128.from_u64(1)).amount() ?? Amount.zero()
+        assert (try max.plus(one)) is .Err(Overflow {})
+        assert (try Amount.zero().minus(one)) is .Err(Insufficient {})
+        assert I128.decode(one.minus(one)?.to_val()) == I128.zero()
+    }
+}
+
+test "a slot saves or keeps" {
+    provide { Memory } {
+        let me: Address<Owner> = Address.fake(1)
+        assert NOTES.get(me).is_none()
+        let (before, slot) = NOTES.edit(me)
+        assert before.is_none()
+        slot.save(Permit.anyone(), 7)
+        let (after, kept) = NOTES.edit(me)
+        kept.keep()
+        assert after == .Some(7)
+        assert NOTES.get(me) == .Some(7)
+    }
+}
+
+test "a counter counts, and both forms of a number compare alike" {
+    provide { Memory } {
+        COUNT.set(Permit.constructor(), U64.zero())
+        let (n, slot) = COUNT.edit()
+        slot.save(Permit.anyone(), n.next())
+        assert COUNT.get().to_val() == U64.zero().next().to_val()
+        assert COUNT.get().less_than(U64.fake(2)) && !U64.fake(1).less_than(COUNT.get())
+    }
+}
+
+@derive(Copy)
+priv struct Note { author: Address<Owner>, stars: u32 }
+
+test "a struct packs and unpacks, and a call reaches the other contract" {
+    provide { Memory } {
+        let note = Note { author: Address.fake(1), stars: 5 }
+        let packed: Packed<Note> = pack("author,stars", [note.author.to_val(), note.stars.to_val()])
+        let fields = [Val.unit(); 2]
+        let again: Packed<Note> = Stored.from_val(packed.to_val())
+        again.unpack("author,stars", mut fields)
+        let back = Note { author: Address.from_val(fields[0]), stars: Stored.from_val(fields[1]) }
+        assert back.author == note.author && back.stars == note.stars
+
+        let me: Address<Owner> = this()
+        me.give(I128.from_u64(9))
+        let token: Address<TokenRole> = Address.fake(0xffff)
+        let answer = call(Permit.anyone(), token, TRANSFER, [me.to_val(), note.author.to_val(), sent(I128.from_u64(4)).to_val()])
+        assert answer == Val.unit() && note.author.held() == I128.from_u64(4) && held_here() == I128.from_u64(5)
+    }
+}
+
+test "a deadline passes on its exact second" {
+    provide { Memory } {
+        Control.set_time(Timestamp.fake(50))
+        assert Timestamp.fake(50).has_passed() && !Timestamp.fake(51).has_passed()
+        assert (try Timestamp.fake(51).require_passed()) is .Err(NotYet {})
+        assert (try Timestamp.fake(50).require_passed()) is .Ok(_)
+    }
+}
+
+test "the wrong type traps" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap(|| { let _: bool = Stored.from_val(Stored.to_val(7u32)) })
+        std.test.expect_trap(|| { let _: Address<Owner> = Stored.from_val(Val.unit()) })
+        std.test.expect_trap(|| { let _ = Unchecked.from_val(U64.zero().to_val()) })
+        std.test.expect_trap(|| { let _ = Val.symbol("ten_letters") })
+    }
+}
+
+/// `blood test soroban -k "mul_div is exact" --fuzz 30s` searches for longer.
+test "mul_div is exact" (seed: u64, mut t: std.Tape) {
+    let d = big(t.uint_span(0, 1 << 62), t.uint_span(1, std.u64.MAX))
+    let q = big(t.uint_span(0, 1 << 62), t.uint_span(0, std.u64.MAX))
+    assert I128.mul_div(d, q, d) == q
+    assert I128.mul_div(q, d, d) == q
+}
+
+test "mul_div traps when the result doesn't fit" {
+    provide { std.test.TrapChild } {
+        let max = big(0x7fff_ffff_ffff_ffff, std.u64.MAX)
+        std.test.expect_trap(|| { let _ = I128.mul_div(max, I128.from_u64(2), I128.from_u64(1)) })
+        std.test.expect_trap(|| { let _ = I128.mul_div(max, max, I128.zero()) })
+    }
+}

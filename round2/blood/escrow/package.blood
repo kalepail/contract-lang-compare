@@ -1,0 +1,11 @@
+Package {
+    name: "escrow"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "soroban", allow_ffi: true }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["__constructor", "open_escrow", "release", "refund", "resolve", "get"]
+        common: Link { c_sources: ["abi/meta.c"] }
+    }
+}

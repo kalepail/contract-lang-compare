@@ -1,0 +1,91 @@
+namespace token
+
+priv fn n(x: u64) -> soroban.I128 { soroban.I128.from_u64(x) }
+
+test "mint then transfer moves the money and emits two events" {
+    provide { soroban.Memory } {
+        let (admin, ann, bob) = (soroban.Address.fake(1), soroban.Address.fake(2), soroban.Address.fake(3))
+        init(admin)
+        soroban.Control.sign(admin)
+        soroban.Control.sign(ann)
+        mint(ann, n(100))?
+        transfer(ann, bob, n(30))?
+        assert balance(ann) == n(70)
+        assert balance(bob) == n(30)
+        assert soroban.Control.event_count() == 2
+    }
+}
+
+test "a transfer to yourself changes nothing" {
+    provide { soroban.Memory } {
+        let (admin, ann) = (soroban.Address.fake(1), soroban.Address.fake(2))
+        init(admin)
+        soroban.Control.sign(admin)
+        soroban.Control.sign(ann)
+        mint(ann, n(100))?
+        transfer(ann, ann, n(40))?
+        assert balance(ann) == n(100)
+    }
+}
+
+test "overdraft, negative amount and supply overflow are typed errors" {
+    provide { soroban.Memory } {
+        let (admin, ann, bob) = (soroban.Address.fake(1), soroban.Address.fake(2), soroban.Address.fake(3))
+        init(admin)
+        soroban.Control.sign(admin)
+        soroban.Control.sign(ann)
+        mint(ann, n(10))?
+        assert (try transfer(ann, bob, n(11))) is .Err(.InsufficientBalance)
+        let minus_one = soroban.I128.zero().sub(n(1))?
+        assert (try transfer(ann, bob, minus_one)) is .Err(.NegativeAmount)
+        let max = soroban.I128.from_bits(0x7fff_ffff_ffff_ffff, std.u64.MAX)
+        assert (try mint(ann, max)) is .Err(.Overflow)
+        assert balance(ann) == n(10)
+        assert balance(bob) == n(0)
+    }
+}
+
+test "nobody mints or transfers without signing" {
+    provide { soroban.Memory, std.test.TrapChild } {
+        let (admin, ann) = (soroban.Address.fake(1), soroban.Address.fake(2))
+        init(admin)
+        soroban.Control.sign(ann)
+        std.test.expect_trap(|| { let _ = try mint(ann, n(1)) })
+        soroban.Control.unsign_all()
+        soroban.Control.sign(admin)
+        std.test.expect_trap(|| { let _ = try transfer(ann, admin, n(0)) })
+    }
+}
+
+/// Random mints and transfers, checked against plain u64 bookkeeping.
+test "supply is conserved" {
+    verify.property(seed: 7, trials: 300) { mut t =>
+        provide { soroban.Memory } {
+            let admin = soroban.Address.fake(9)
+            init(admin)
+            soroban.Control.sign(admin)
+            let who = [soroban.Address.fake(1), soroban.Address.fake(2), soroban.Address.fake(3)]
+            for i in 0..3 { soroban.Control.sign(who[i]) }
+            let held: Vec<u64> = [0, 0, 0]
+            let ok = true
+            for _step in 0..12 {
+                let (a, b) = (t.pick(3), t.pick(3))
+                let amount = t.uint_span(0, 1_000_000_000_000_000_000)
+                if t.pick(3) == 0 {
+                    if held[a] < 4_000_000_000_000_000_000 {
+                        if (try mint(who[a], n(amount))) is .Ok(_) { held[a] += amount } else { ok = false }
+                    }
+                } else {
+                    let sent = (try transfer(who[a], who[b], n(amount))) is .Ok(_)
+                    if sent != (held[a] >= amount) { ok = false }
+                    if sent {
+                        held[a] -= amount
+                        held[b] += amount
+                    }
+                }
+            }
+            for i in 0..3 { if balance(who[i]) != n(held[i]) { ok = false } }
+            ok
+        }
+    }
+}

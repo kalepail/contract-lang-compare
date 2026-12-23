@@ -1,0 +1,47 @@
+namespace calc
+
+priv fn big(x: soroban.I128) -> std.bigint.BigInt {
+    let (hi, lo) = x.bits()
+    std.bigint.BigInt.from_u64(hi).shl(64).add(std.bigint.BigInt.from_u64(lo))
+}
+
+/// 1 to 2^110, spread over all sizes and both ends.
+priv fn any_amount(mut t: std.Tape) -> soroban.I128 {
+    match t.pick(5) {
+        0 => soroban.I128.from_u64(1 + t.pick(3))
+        1 => LIMIT
+        2 => soroban.I128.from_bits((1 << 46) - 1, std.u64.MAX - t.pick(3))
+        3 => soroban.I128.from_bits(0, t.draw<u64>() >> t.pick(64) | 1)
+        _ => soroban.I128.from_bits(t.draw<u64>() >> (18 + t.pick(46)), t.draw<u64>() | 1)
+    }
+}
+
+test "quote equals the formula in unlimited precision" {
+    verify.property(seed: 21, trials: 100_000) { mut t =>
+        let (reserve_in, reserve_out, amount_in) = (any_amount(mut t), any_amount(mut t), any_amount(mut t))
+        let fee = [0u64, 1, 30, 9_999, 10_000, t.pick(10_001)][t.pick(6)]
+        let net = big(amount_in).mul(std.bigint.BigInt.from_u64(10_000 - fee))
+        let total = big(reserve_in).mul(std.bigint.BigInt.from_u64(10_000)).add(net)
+        let want = net.mul(big(reserve_out)).div(total) ?? std.bigint.BigInt.from_i64(-1)
+        match (try quote(reserve_in, reserve_out, amount_in, fee.to_u32())) {
+            .Ok(got) => big(got) == want
+            .Err(_) => false
+        }
+    }
+}
+
+test "bad input is reported before too big" {
+    let (one, over) = (soroban.I128.from_u64(1), soroban.I128.from_bits(1 << 46, 1))
+    let (zero, negative) = (soroban.I128.zero(), soroban.I128.from_bits(1 << 63, 0))
+    assert (try quote(over, zero, one, 0)) is .Err(.BadInput)
+    assert (try quote(negative, over, one, 0)) is .Err(.BadInput)
+    assert (try quote(over, one, one, 10_001)) is .Err(.BadInput)
+    assert (try quote(over, one, one, 10_000)) is .Err(.TooBig)
+    assert (try quote(one, over, one, 0)) is .Err(.TooBig)
+    assert (try quote(one, one, over, 0)) is .Err(.TooBig)
+}
+
+test "primes are counted up to and including n" {
+    let got = [primes(0), primes(1), primes(2), primes(3), primes(4), primes(100), primes(10_000)]
+    assert got == [0u32, 0, 1, 2, 2, 25, 1_229]
+}

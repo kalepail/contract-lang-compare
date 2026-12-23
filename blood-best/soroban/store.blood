@@ -1,0 +1,70 @@
+/// Typed storage. A contract declares each item once, as a `const`: the key, the types and how long it
+/// lives. Writing always renews that lifetime, so it can't be forgotten.
+namespace soroban
+
+/// About a day of 5-second ledgers. An entry isn't renewed again within a day of the last time.
+priv const DAY: u32 = 17_280
+
+/// One value in the contract's instance storage. It lives as long as the contract does.
+@derive(Copy)
+pub struct Instance<V> { pub key: Val, pub lifetime: u32 }
+
+/// A value for each `K`, in persistent storage, stored under the key itself. So a contract can have
+/// one `Persistent` for each type of key. `lifetime` is in ledgers.
+@derive(Copy)
+pub struct Persistent<K, V> { pub lifetime: u32 }
+
+/// The same in temporary storage, which is cheaper: but the host deletes an entry when its lifetime
+/// ends, and nobody can restore it. Never keep money here.
+@derive(Copy)
+pub struct Temporary<K, V> { pub lifetime: u32 }
+
+/// A value that was read in order to change it. Being `linear`, it must be saved or kept, exactly once:
+/// the compiler refuses code that reads for a change and forgets to write.
+pub linear struct Slot<V> { priv key: Val, priv d: Durability, priv lifetime: u32 }
+
+pub fn Instance.get<V: Stored>(i: Instance<V>) -> V needs { Read } { V.from_val(Read.must_get(i.key, .Instance)) }
+pub fn Instance.edit<V: Stored>(i: Instance<V>) -> (V, Slot<V>) needs { Read } {
+    (i.get(), Slot<V> { key: i.key, d: .Instance, lifetime: i.lifetime })
+}
+/// For the constructor.
+pub fn Instance.set<V: Stored>(i: Instance<V>, _by: Permit, value: V) needs { Write } {
+    Write.put(i.key, Stored.to_val(value), .Instance)
+}
+
+pub fn Persistent.get<K: Stored, V: Stored>(p: Persistent<K, V>, key: K) -> Option<V> needs { Read } {
+    match Read.get(Stored.to_val(key), .Persistent) { .Some(v) => .Some(V.from_val(v)), .None => .None }
+}
+pub fn Persistent.edit<K: Stored, V: Stored>(p: Persistent<K, V>, key: K) -> (Option<V>, Slot<V>)
+    needs { Read } {
+    (p.get(key), Slot<V> { key: Stored.to_val(key), d: .Persistent, lifetime: p.lifetime })
+}
+/// For a key that is known to be new. To change an entry, use `edit`.
+pub fn Persistent.insert<K: Stored, V: Stored>(p: Persistent<K, V>, by: Permit, key: K, value: V)
+    needs { Write } {
+    let slot = Slot<V> { key: Stored.to_val(key), d: .Persistent, lifetime: p.lifetime }
+    slot.save(by, value)
+}
+
+pub fn Temporary.get<K: Stored, V: Stored>(p: Temporary<K, V>, key: K) -> Option<V> needs { Read } {
+    match Read.get(Stored.to_val(key), .Temporary) { .Some(v) => .Some(V.from_val(v)), .None => .None }
+}
+pub fn Temporary.edit<K: Stored, V: Stored>(p: Temporary<K, V>, key: K) -> (Option<V>, Slot<V>)
+    needs { Read } {
+    (p.get(key), Slot<V> { key: Stored.to_val(key), d: .Temporary, lifetime: p.lifetime })
+}
+pub fn Temporary.insert<K: Stored, V: Stored>(p: Temporary<K, V>, by: Permit, key: K, value: V)
+    needs { Write } {
+    let slot = Slot<V> { key: Stored.to_val(key), d: .Temporary, lifetime: p.lifetime }
+    slot.save(by, value)
+}
+
+/// Writes the new value and renews its lifetime, and the contract's own: reading it back takes both.
+pub fn Slot.save<V: Stored>(move s: Slot<V>, _by: Permit, value: V) needs { Write } {
+    let Slot { key, d, lifetime } = move s
+    Write.put(key, Stored.to_val(value), d)
+    if !(d is .Instance) { Write.keep_alive(key, d, lifetime - DAY, lifetime) }
+    Write.keep_instance_alive(lifetime - DAY, lifetime)
+}
+/// Leaves the stored value as it was.
+pub fn Slot.keep<V>(move s: Slot<V>) { let Slot { .. } = move s }

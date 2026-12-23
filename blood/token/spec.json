@@ -1,0 +1,10 @@
+{
+  "protocol": 30,
+  "functions": [
+    {"name": "__constructor", "in": [["admin", "address"]], "out": null},
+    {"name": "mint", "in": [["to", "address"], ["amount", "i128"]], "out": "result<Error>"},
+    {"name": "transfer", "in": [["from", "address"], ["to", "address"], ["amount", "i128"]], "out": "result<Error>"},
+    {"name": "balance", "in": [["of", "address"]], "out": "i128"}
+  ],
+  "errors": {"Error": {"NegativeAmount": 1, "InsufficientBalance": 2, "Overflow": 3}}
+}

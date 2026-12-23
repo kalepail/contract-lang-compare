@@ -1,0 +1,362 @@
+/// Holds a buyer's tokens until they are released to the seller or refunded.
+contract EscrowContract {
+    use "stellar/token"
+
+    errors {
+        /// The amount isn't positive.
+        BadAmount = 1,
+        /// The deadline isn't in the future.
+        BadDeadline = 2,
+        /// No escrow has this id.
+        NotFound = 3,
+        /// The escrow was already paid out.
+        NotOpen = 4,
+        /// The deadline hasn't been reached.
+        TooEarly = 5
+    }
+
+    /// One escrow. `state` is 0 while open, 1 once the seller was paid, 2 once the buyer was refunded.
+    record Escrow {
+        amount: i128,
+        buyer: Address,
+        deadline: u64,
+        seller: Address,
+        state: u32
+    }
+
+    /// An escrow was opened and funded.
+    event Opened('open') single { topic id: u64, amount: i128 }
+    /// The seller was paid.
+    event Released('release') single { topic id: u64, amount: i128 }
+    /// The buyer was paid back.
+    event Refunded('refund') single { topic id: u64, amount: i128 }
+
+    const OPEN = 0
+    const RELEASED = 1
+    const REFUNDED = 2
+
+    // About 31 days of ledgers. Escrows are renewed in full on every write. The instance is shared by
+    // all calls, so it is only renewed once it has lost a day.
+    const TTL = 535_680
+    const INSTANCE_THRESHOLD = 518_400
+
+    instance token_id: Address key 'token'
+    instance judge: Address key 'arbiter'
+    instance next_id: u64
+    persistent escrows[id: u64]: Escrow key id
+
+    init(token: Address, arbiter: Address) {
+        write token_id = token
+        write judge = arbiter
+    }
+
+    /// Move `amount` tokens from the buyer to this contract. Returns the new escrow's id.
+    pub fn open(buyer: Address, seller: Address, amount: i128, deadline: u64) -> u64 throws Error {
+        check amount > 0i128 else BadAmount
+        check deadline > ledger_timestamp else BadDeadline
+        auth buyer
+        let id = read next_id ?? 0u64
+        write next_id = id + 1u64
+        save(id, Escrow(amount: amount, buyer: buyer, deadline: deadline, seller: seller, state: OPEN))
+        call Token(read token_id else trap).transfer(buyer, self, amount)
+        emit Opened(id, amount)
+        return id
+    }
+
+    /// Pay the seller. The buyer may do this at any time while the escrow is open.
+    pub fn release(id: u64) throws Error {
+        let escrow = open_escrow(id)
+        auth escrow.buyer
+        pay_seller(id, escrow)
+    }
+
+    /// Pay the buyer back. Anyone may do this once the deadline is reached.
+    pub fn refund(id: u64) throws Error {
+        let escrow = open_escrow(id)
+        check ledger_timestamp >= escrow.deadline else TooEarly
+        pay_buyer(id, escrow)
+    }
+
+    /// Pay the seller or the buyer. The arbiter may do this at any time while the escrow is open.
+    pub fn resolve(id: u64, to_seller: bool) throws Error {
+        let escrow = open_escrow(id)
+        auth (read judge else trap)
+        if to_seller { pay_seller(id, escrow) } else { pay_buyer(id, escrow) }
+    }
+
+    /// Read one escrow.
+    pub view fn get(id: u64) -> Escrow throws Error {
+        return read escrows[id] else NotFound
+    }
+
+    view fn open_escrow(id: u64) -> Escrow {
+        let escrow = read escrows[id] else NotFound
+        check escrow.state == OPEN else NotOpen
+        return escrow
+    }
+
+    fn pay_seller(id: u64, escrow: Escrow) {
+        settle(id, escrow, RELEASED, escrow.seller)
+        emit Released(id, escrow.amount)
+    }
+
+    fn pay_buyer(id: u64, escrow: Escrow) {
+        settle(id, escrow, REFUNDED, escrow.buyer)
+        emit Refunded(id, escrow.amount)
+    }
+
+    // The state is final before the token is called.
+    fn settle(id: u64, escrow: Escrow, state: u32, payee: Address) {
+        save(id, Escrow(state: state, ..escrow))
+        call Token(read token_id else trap).transfer(self, payee, escrow.amount)
+    }
+
+    fn save(id: u64, escrow: Escrow) {
+        write escrows[id] = escrow
+        extend escrows[id] to TTL threshold TTL
+        extend instance to TTL threshold INSTANCE_THRESHOLD
+    }
+
+    // The requirements, stated from the outside. The language can't name a field of an indexed record,
+    // so who is paid, and by whose authority a release happens, isn't here.
+    spec {
+        // Only the constructor sets these, and every payment relies on them.
+        invariant exists token_id
+        invariant exists judge
+
+        open(buyer, seller, amount, deadline) {
+            ensures authorized(buyer)
+            ensures amount > 0
+            ensures result == old(read next_id ?? 0)
+            ensures (read next_id ?? 0) == result + 1
+            ensures exists next_id
+        }
+        release(id) {
+            ensures old(exists escrows[id])
+            ensures exists escrows[id]
+            ensures (read next_id ?? 0) == old(read next_id ?? 0)
+        }
+        refund(id) {
+            ensures old(exists escrows[id])
+            ensures exists escrows[id]
+            ensures (read next_id ?? 0) == old(read next_id ?? 0)
+        }
+        resolve(id, to_seller) {
+            ensures authorized(old(judge))
+            ensures old(exists escrows[id])
+            ensures exists escrows[id]
+            ensures (read next_id ?? 0) == old(read next_id ?? 0)
+        }
+        get(id) {
+            ensures old(exists escrows[id])
+            ensures exists escrows[id]
+            ensures (read next_id ?? 0) == old(read next_id ?? 0)
+        }
+
+        // Opening: ids count up from 0, one entry is added and none is lost.
+        rule open_counts_by_one(buyer: Address, seller: Address, amount: i128, deadline: u64) {
+            call open(buyer, seller, amount, deadline)
+            assert (read next_id ?? 0) == old(read next_id ?? 0) + 1
+        }
+        rule first_id_is_zero(buyer: Address, seller: Address, amount: i128, deadline: u64) {
+            assume !(exists next_id)
+            call open(buyer, seller, amount, deadline)
+            assert result == 0
+        }
+        rule ids_are_distinct(buyer: Address, seller: Address, amount: i128, deadline: u64, other: i128, later: u64) {
+            let first = call open(buyer, seller, amount, deadline)
+            let second = call open(seller, buyer, other, later)
+            assert second == first + 1
+        }
+        rule open_stores_the_escrow(buyer: Address, seller: Address, amount: i128, deadline: u64) {
+            let id = call open(buyer, seller, amount, deadline)
+            let stored: bool = exists escrows[id]
+            assert stored
+        }
+        rule open_keeps_the_others(buyer: Address, seller: Address, amount: i128, deadline: u64, id: u64) {
+            let was: bool = exists escrows[id]
+            call open(buyer, seller, amount, deadline)
+            let now: bool = exists escrows[id]
+            assert !was || now
+        }
+        // The prover also tries ids in a second encoding that no real ledger key uses. Stay with the real one.
+        rule open_adds_only_its_id(buyer: Address, seller: Address, amount: i128, deadline: u64, id: u64) {
+            let low = wasm_low(id)
+            let high = wasm_high(id)
+            assume high == 0 && low == id * 256 + 6
+            let was: bool = exists escrows[id]
+            call open(buyer, seller, amount, deadline)
+            let now: bool = exists escrows[id]
+            assert !now || was || id == result
+        }
+        // The token and the arbiter are fixed for good.
+        rule open_keeps_the_setup(buyer: Address, seller: Address, amount: i128, deadline: u64, other: Address) {
+            let token: Address = read token_id ?? other
+            let arbiter: Address = read judge ?? other
+            call open(buyer, seller, amount, deadline)
+            let token_after: Address = read token_id ?? other
+            let arbiter_after: Address = read judge ?? other
+            assert token_after == token && arbiter_after == arbiter
+        }
+        rule release_keeps_the_setup(id: u64, other: Address) {
+            let token: Address = read token_id ?? other
+            let arbiter: Address = read judge ?? other
+            call release(id)
+            let token_after: Address = read token_id ?? other
+            let arbiter_after: Address = read judge ?? other
+            assert token_after == token && arbiter_after == arbiter
+        }
+        rule refund_keeps_the_setup(id: u64, other: Address) {
+            let token: Address = read token_id ?? other
+            let arbiter: Address = read judge ?? other
+            call refund(id)
+            let token_after: Address = read token_id ?? other
+            let arbiter_after: Address = read judge ?? other
+            assert token_after == token && arbiter_after == arbiter
+        }
+        rule resolve_keeps_the_setup(id: u64, to_seller: bool, other: Address) {
+            let token: Address = read token_id ?? other
+            let arbiter: Address = read judge ?? other
+            call resolve(id, to_seller)
+            let token_after: Address = read token_id ?? other
+            let arbiter_after: Address = read judge ?? other
+            assert token_after == token && arbiter_after == arbiter
+        }
+        // Paying one escrow neither adds nor removes any.
+        rule release_keeps_the_entries(id: u64, other: u64) {
+            let was: bool = exists escrows[other]
+            call release(id)
+            let now: bool = exists escrows[other]
+            assert now == was
+        }
+        rule refund_keeps_the_entries(id: u64, other: u64) {
+            let was: bool = exists escrows[other]
+            call refund(id)
+            let now: bool = exists escrows[other]
+            assert now == was
+        }
+        rule resolve_keeps_the_entries(id: u64, to_seller: bool, other: u64) {
+            let was: bool = exists escrows[other]
+            call resolve(id, to_seller)
+            let now: bool = exists escrows[other]
+            assert now == was
+        }
+        rule get_keeps_the_entries(id: u64, other: u64) {
+            let was: bool = exists escrows[other]
+            call get(id)
+            let now: bool = exists escrows[other]
+            assert now == was
+        }
+        // Bad arguments and unknown ids must fail.
+        rule open_needs_an_amount(buyer: Address, seller: Address, amount: i128, deadline: u64) {
+            assume amount <= 0
+            call open(buyer, seller, amount, deadline)
+            rejects
+        }
+        rule release_needs_an_escrow(id: u64) {
+            assume !(exists escrows[id])
+            call release(id)
+            rejects
+        }
+        rule refund_needs_an_escrow(id: u64) {
+            assume !(exists escrows[id])
+            call refund(id)
+            rejects
+        }
+        rule resolve_needs_an_escrow(id: u64, to_seller: bool) {
+            assume !(exists escrows[id])
+            call resolve(id, to_seller)
+            rejects
+        }
+        rule get_needs_an_escrow(id: u64) {
+            assume !(exists escrows[id])
+            call get(id)
+            rejects
+        }
+        rule resolve_needs_an_arbiter(id: u64, to_seller: bool) {
+            assume !(exists judge)
+            call resolve(id, to_seller)
+            rejects
+        }
+        // An escrow is paid out once, whoever was paid and whoever asks next.
+        rule release_then_release(id: u64) {
+            call release(id)
+            call release(id)
+            rejects
+        }
+        rule release_then_refund(id: u64) {
+            call release(id)
+            call refund(id)
+            rejects
+        }
+        rule release_then_resolve(id: u64, to_seller: bool) {
+            call release(id)
+            call resolve(id, to_seller)
+            rejects
+        }
+        rule refund_then_release(id: u64) {
+            call refund(id)
+            call release(id)
+            rejects
+        }
+        rule refund_then_refund(id: u64) {
+            call refund(id)
+            call refund(id)
+            rejects
+        }
+        rule refund_then_resolve(id: u64, to_seller: bool) {
+            call refund(id)
+            call resolve(id, to_seller)
+            rejects
+        }
+        rule resolve_then_release(id: u64, to_seller: bool) {
+            call resolve(id, to_seller)
+            call release(id)
+            rejects
+        }
+        rule resolve_then_refund(id: u64, to_seller: bool) {
+            call resolve(id, to_seller)
+            call refund(id)
+            rejects
+        }
+        rule resolve_then_resolve(id: u64, to_seller: bool, again: bool) {
+            call resolve(id, to_seller)
+            call resolve(id, again)
+            rejects
+        }
+        // What must be possible.
+        rule can_open(buyer: Address, seller: Address, amount: i128, deadline: u64) {
+            call open(buyer, seller, amount, deadline)
+            satisfy amount > 0 && buyer != seller
+        }
+        rule can_release(buyer: Address, seller: Address, amount: i128, deadline: u64) {
+            let id = call open(buyer, seller, amount, deadline)
+            call release(id)
+            satisfy true
+        }
+        rule can_refund(id: u64) {
+            call refund(id)
+            satisfy true
+        }
+        rule can_resolve(buyer: Address, seller: Address, amount: i128, deadline: u64, to_seller: bool) {
+            let id = call open(buyer, seller, amount, deadline)
+            call resolve(id, to_seller)
+            satisfy to_seller
+        }
+        rule can_resolve_back(buyer: Address, seller: Address, amount: i128, deadline: u64, to_seller: bool) {
+            let id = call open(buyer, seller, amount, deadline)
+            call resolve(id, to_seller)
+            satisfy !to_seller
+        }
+        rule can_read_after_payment(id: u64) {
+            call release(id)
+            call get(id)
+            satisfy true
+        }
+        rule can_pay_two(a: u64, b: u64) {
+            call release(a)
+            call release(b)
+            satisfy a != b
+        }
+    }
+}

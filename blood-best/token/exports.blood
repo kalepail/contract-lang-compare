@@ -1,0 +1,29 @@
+/// The wasm boundary: decode the arguments, wire the real host, turn a failure into an error value.
+namespace token
+
+priv fn arg<T: soroban.Stored>(raw: u64) -> T { T.from_val(soroban.Val.from_raw(raw)) }
+
+priv fn done(r: Result<(), Error>) -> u64 {
+    match r { .Ok(_) => soroban.Val.unit().to_raw(), .Err(e) => soroban.Val.from_error(e.code()).to_raw() }
+}
+
+@export("__constructor")
+pub fn export_constructor(admin: u64) -> u64 {
+    provide { soroban.Change } { init(arg(admin)) }
+    soroban.Val.unit().to_raw()
+}
+
+@export("mint")
+pub fn export_mint(to: u64, amount: u64) -> u64 {
+    provide { soroban.Change } { done(try mint(arg(to), arg(amount))) }
+}
+
+@export("transfer")
+pub fn export_transfer(from: u64, to: u64, amount: u64) -> u64 {
+    provide { soroban.Change } { done(try transfer(arg(from), arg(to), arg(amount))) }
+}
+
+@export("balance")
+pub fn export_balance(of: u64) -> u64 {
+    provide { soroban.View } { balance(arg(of)).to_val().to_raw() }
+}

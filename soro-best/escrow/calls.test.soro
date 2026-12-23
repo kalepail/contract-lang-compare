@@ -1,0 +1,106 @@
+// Ordinary calls of every public function, so that the spec is observed on real calls.
+// Copy to escrow.test.soro to run it. Nothing about the outcome is asserted here,
+// and `try` keeps a call that fails from failing the test, so only the `spec` can object.
+// The token is the one in ../token: address(9). Arbiter: address(8). Token admin: address(7).
+test "open, release, refund at the deadline, resolve both ways" {
+    mock auth
+    let token = address(9)
+    let alice = address(2)
+    let bob = address(3)
+    deploy(token, "../token/token.soro", address(7))
+    invoke_at(token, 'mint', alice, 1000i128)
+    invoke_at(token, 'mint', bob, 1000i128)
+    init(token, address(8))
+    ledger(sequence: 10, timestamp: 1000u64)
+    _ = try open(alice, bob, 100i128, 2000u64)
+    _ = try open(bob, alice, 50i128, 3000u64)
+    _ = try open(alice, bob, 1i128, 1001u64)
+    _ = try open(alice, alice, 10i128, 5000u64)
+    _ = try open(bob, alice, 20i128, 18446744073709551615u64)
+    _ = try get(0u64)
+    _ = try release(0u64)
+    _ = try get(0u64)
+    ledger(sequence: 20, timestamp: 3000u64)
+    _ = try refund(1u64)
+    _ = try get(1u64)
+    _ = try refund(2u64)
+    _ = try resolve(3u64, true)
+    _ = try get(3u64)
+    _ = try resolve(4u64, false)
+    _ = try get(4u64)
+    _ = try open(bob, alice, 5i128, 3001u64)
+    _ = try release(5u64)
+    assert true
+}
+test "a second round with other parties" {
+    mock auth
+    let token = address(9)
+    deploy(token, "../token/token.soro", address(7))
+    invoke_at(token, 'mint', address(4), 170141183460469231731687303715884105727i128)
+    init(token, address(8))
+    ledger(sequence: 10, timestamp: 1u64)
+    _ = try open(address(4), address(5), 170141183460469231731687303715884105726i128, 2u64)
+    _ = try open(address(4), address(5), 1i128, 2u64)
+    _ = try resolve(1u64, true)
+    _ = try resolve(0u64, false)
+    assert true
+}
+test "calls that should fail" {
+    mock auth
+    let token = address(9)
+    let alice = address(2)
+    let bob = address(3)
+    deploy(token, "../token/token.soro", address(7))
+    invoke_at(token, 'mint', alice, 1000i128)
+    init(token, address(8))
+    ledger(sequence: 10, timestamp: 1000u64)
+    _ = try open(alice, bob, 0i128, 2000u64)
+    _ = try open(alice, bob, -5i128, 2000u64)
+    _ = try open(alice, bob, 5i128, 1000u64)
+    _ = try open(alice, bob, 5i128, 999u64)
+    _ = try open(alice, bob, 5i128, 0u64)
+    _ = try open(alice, bob, 1001i128, 2000u64)
+    _ = try get(0u64)
+    _ = try release(0u64)
+    _ = try refund(0u64)
+    _ = try resolve(0u64, true)
+    _ = try open(alice, bob, 5i128, 2000u64)
+    _ = try open(alice, bob, 6i128, 2000u64)
+    _ = try open(alice, bob, 7i128, 2000u64)
+    _ = try refund(0u64)
+    ledger(sequence: 11, timestamp: 1999u64)
+    _ = try refund(0u64)
+    _ = try release(0u64)
+    ledger(sequence: 12, timestamp: 2000u64)
+    _ = try release(0u64)
+    _ = try refund(0u64)
+    _ = try resolve(0u64, false)
+    _ = try refund(1u64)
+    _ = try release(1u64)
+    _ = try refund(1u64)
+    _ = try resolve(1u64, true)
+    _ = try resolve(2u64, false)
+    _ = try release(2u64)
+    _ = try refund(2u64)
+    _ = try resolve(2u64, false)
+    _ = try get(3u64)
+    assert true
+}
+test "calls without authorization" {
+    mock auth
+    let token = address(9)
+    let alice = address(2)
+    deploy(token, "../token/token.soro", address(7))
+    invoke_at(token, 'mint', alice, 1000i128)
+    init(token, address(8))
+    ledger(sequence: 10, timestamp: 1000u64)
+    _ = try open(alice, address(3), 5i128, 2000u64)
+    deny auth
+    _ = try open(alice, address(3), 5i128, 2000u64)
+    _ = try release(0u64)
+    _ = try resolve(0u64, true)
+    _ = try get(0u64)
+    ledger(sequence: 11, timestamp: 2000u64)
+    _ = try refund(0u64)
+    assert true
+}

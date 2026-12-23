@@ -1,0 +1,71 @@
+/// Soroban's 64-bit tagged value and the typed handles built on it. `raw` is `priv`, so a contract
+/// can't forge an `Address` from an integer: it only gets one by decoding an argument.
+namespace soroban
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Val { priv raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Address { priv raw: u64 }
+
+/// Tags from `soroban-env-common/src/val.rs`.
+priv const TAG_FALSE: u64 = 0
+priv const TAG_TRUE: u64 = 1
+priv const TAG_VOID: u64 = 2
+priv const TAG_ERROR: u64 = 3
+priv const TAG_U32: u64 = 4
+priv const TAG_U64_SMALL: u64 = 6
+priv const TAG_I128_SMALL: u64 = 11
+priv const TAG_SYMBOL_SMALL: u64 = 14
+priv const TAG_U64_OBJECT: u64 = 64
+priv const TAG_I128_OBJECT: u64 = 69
+priv const TAG_MAP_OBJECT: u64 = 76
+priv const TAG_ADDRESS_OBJECT: u64 = 77
+
+pub fn Val.tag(v: Val) -> u64 { v.raw & 0xff }
+
+pub fn Val.unit() -> Val { Val { raw: TAG_VOID } }
+/// For the export boundary only. A `Val` proves nothing until something decodes it.
+pub fn Val.from_raw(raw: u64) -> Val { Val { raw } }
+pub fn Val.to_raw(v: Val) -> u64 { v.raw }
+
+/// A contract error. Returning it from an export makes the host roll the call back.
+pub fn Val.from_error(code: u32) -> Val { Val { raw: (code.to_u64() << 32) | TAG_ERROR } }
+pub fn Val.from_u32(n: u32) -> Val { Val { raw: (n.to_u64() << 32) | TAG_U32 } }
+pub fn Val.from_address(a: Address) -> Val { Val { raw: a.raw } }
+
+/// Traps unless `v` is a u32.
+pub fn Val.to_u32(v: Val) -> u32 {
+    assert v.tag() == TAG_U32
+    (v.raw >> 32).to_u32()
+}
+
+/// Traps unless `v` is a bool.
+pub fn Val.to_bool(v: Val) -> bool {
+    assert v.tag() == TAG_TRUE || v.tag() == TAG_FALSE
+    v.tag() == TAG_TRUE
+}
+
+/// Traps unless the caller really passed an address.
+pub fn Address.decode(v: Val) -> Address {
+    assert v.tag() == TAG_ADDRESS_OBJECT
+    Address { raw: v.raw }
+}
+
+/// A symbol of up to 9 characters from `[_0-9A-Za-z]`, packed 6 bits each. Traps on anything else.
+pub fn Val.symbol(s: str) -> Val {
+    assert s.len() <= 9
+    let body: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u64()
+        let code: u64 = if c == 95 { 1 }
+            else if c >= 48 && c <= 57 { c - 46 }
+            else if c >= 65 && c <= 90 { c - 53 }
+            else if c >= 97 && c <= 122 { c - 59 }
+            else { 0 }
+        assert code != 0
+        body = (body << 6) | code
+    }
+    Val { raw: (body << 8) | TAG_SYMBOL_SMALL }
+}

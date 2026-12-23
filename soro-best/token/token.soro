@@ -1,0 +1,175 @@
+// The same token as ../../rust/token, for comparison.
+contract Token {
+    errors { NegativeAmount = 1, InsufficientBalance = 2, Overflow = 3 }
+
+    const MAX = 170141183460469231731687303715884105727i128
+    const TTL_THRESHOLD = 518_400
+    const TTL_EXTEND_TO = 535_680
+
+    instance owner: Address key 'admin'
+    persistent balances[user: Address]: i128 key user
+
+    init(admin: Address) { write owner = admin }
+
+    pub view fn balance(of: Address) -> i128 { return read balances[of] ?? 0i128 }
+
+    fn set_balance(user: Address, amount: i128) {
+        write balances[user] = amount
+        extend balances[user] to TTL_EXTEND_TO threshold TTL_THRESHOLD
+    }
+
+    fn credit(user: Address, amount: i128) {
+        let held = balance(user)
+        // Plain `+` would trap. This keeps the numbered error that the other versions return.
+        check held <= MAX - amount else Overflow
+        set_balance(user, held + amount)
+    }
+
+    pub fn mint(to: Address, amount: i128) throws Error {
+        auth (read owner else trap)
+        check amount >= 0i128 else NegativeAmount
+        credit(to, amount)
+        extend instance to TTL_EXTEND_TO threshold TTL_THRESHOLD
+        emit(topics: ['mint', to], data: amount)
+    }
+
+    pub fn transfer(from: Address, to: Address, amount: i128) throws Error {
+        auth from
+        check amount >= 0i128 else NegativeAmount
+        let held = balance(from)
+        check held >= amount else InsufficientBalance
+        set_balance(from, held - amount)
+        credit(to, amount)
+        extend instance to TTL_EXTEND_TO threshold TTL_THRESHOLD
+        emit(topics: ['transfer', from, to], data: amount)
+    }
+
+    // What the token must guarantee, stated from the outside.
+    spec {
+        // Only the constructor names the admin, and every later call can rely on it.
+        invariant exists owner
+
+        balance(of) {
+            ensures result == (read balances[of] ?? 0)
+            ensures result == old(read balances[of] ?? 0)
+            ensures exists balances[of] == old(exists balances[of])
+            ensures exists owner == old(exists owner)
+        }
+        mint(to, amount) {
+            ensures authorized(old(owner))
+            ensures amount >= 0
+            ensures balance(to) == old(balance(to)) + amount
+            ensures balance(to) <= MAX
+            ensures exists balances[to]
+        }
+        transfer(from, to, amount) {
+            ensures authorized(from)
+            ensures amount >= 0
+            ensures old(balance(from)) >= amount
+            ensures from == to || balance(from) == old(balance(from)) - amount
+            ensures from == to || balance(to) == old(balance(to)) + amount
+            ensures from != to || balance(from) == old(balance(from))
+            ensures balance(to) <= MAX
+            ensures exists balances[from] && exists balances[to]
+        }
+
+        // Every account, not only the parties.
+        rule mint_moves_only_to(to: Address, amount: i128, who: Address) {
+            let credit: i128 = if who == to { amount } else { 0 }
+            call mint(to, amount)
+            assert balance(who) == old(balance(who)) + credit
+        }
+        rule transfer_moves_only_parties(from: Address, to: Address, amount: i128, who: Address) {
+            let debit: i128 = if who == from { amount } else { 0 }
+            let credit: i128 = if who == to { amount } else { 0 }
+            call transfer(from, to, amount)
+            assert balance(who) == old(balance(who)) - debit + credit
+        }
+        // Nothing is created or destroyed by a payment.
+        rule transfer_conserves(from: Address, to: Address, amount: i128) {
+            assume from != to
+            call transfer(from, to, amount)
+            assert balance(from) + balance(to) == old(balance(from)) + old(balance(to))
+        }
+        rule mint_keeps_nonnegative(to: Address, amount: i128, who: Address) {
+            assume balance(who) >= 0
+            call mint(to, amount)
+            assert balance(who) >= 0
+        }
+        rule transfer_keeps_nonnegative(from: Address, to: Address, amount: i128, who: Address) {
+            assume balance(who) >= 0
+            call transfer(from, to, amount)
+            assert balance(who) >= 0
+        }
+        // The admin is fixed for good.
+        rule mint_keeps_admin(to: Address, amount: i128, other: Address) {
+            let before: Address = read owner ?? other
+            call mint(to, amount)
+            let after: Address = read owner ?? other
+            assert after == before
+        }
+        rule transfer_keeps_admin(from: Address, to: Address, amount: i128, other: Address) {
+            let before: Address = read owner ?? other
+            call transfer(from, to, amount)
+            let after: Address = read owner ?? other
+            assert after == before
+        }
+        rule reading_changes_nothing(of: Address, who: Address) {
+            call balance(of)
+            assert balance(who) == old(balance(who)) && exists balances[who] == old(exists balances[who])
+        }
+
+        // Calls that must fail.
+        rule mint_negative(to: Address, amount: i128) {
+            assume amount < 0
+            call mint(to, amount)
+            rejects
+        }
+        rule mint_without_admin(to: Address, amount: i128) {
+            assume !(exists owner)
+            call mint(to, amount)
+            rejects
+        }
+        rule transfer_negative(from: Address, to: Address, amount: i128) {
+            assume amount < 0
+            call transfer(from, to, amount)
+            rejects
+        }
+        rule transfer_too_much(from: Address, to: Address, amount: i128) {
+            assume amount > balance(from)
+            call transfer(from, to, amount)
+            rejects
+        }
+        rule spend_twice(from: Address, to: Address, amount: i128) {
+            assume from != to && amount > 0 && balance(from) < 2 * amount
+            call transfer(from, to, amount)
+            call transfer(from, to, amount)
+            rejects
+        }
+
+        // Calls that must be possible.
+        rule can_mint(to: Address, amount: i128) {
+            call mint(to, amount)
+            satisfy amount > 0
+        }
+        rule can_mint_zero(to: Address) {
+            call mint(to, 0)
+            satisfy true
+        }
+        rule can_pay_everything(from: Address, to: Address, amount: i128) {
+            assume from != to && amount > 0 && balance(from) == amount
+            call transfer(from, to, amount)
+            satisfy balance(from) == 0
+        }
+        rule can_pay_self(from: Address, amount: i128) {
+            assume amount > 0
+            call transfer(from, from, amount)
+            satisfy balance(from) == amount
+        }
+        rule can_pay_nothing(from: Address, to: Address) {
+            assume !(exists balances[from])
+            call transfer(from, to, 0)
+            satisfy from != to
+        }
+    }
+}

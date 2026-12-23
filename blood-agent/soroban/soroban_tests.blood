@@ -1,0 +1,125 @@
+namespace soroban
+
+priv fn same(got: Result<I128, Overflow>, want: Option<I128>) -> bool {
+    match got { .Ok(g) => want == .Some(g), .Err(_) => want is .None }
+}
+
+/// An independent oracle: do the sum in 32-bit limbs, sign-extended to 160 bits, and check the top.
+priv fn slow_sum(a: I128, b: I128, negate_b: bool) -> Option<I128> {
+    let carry: u64 = if negate_b { 1 } else { 0 }
+    let out: [u64; 5] = [0u64; 5]
+    for i in 0..5 {
+        let y = limb(b, i)
+        let sum = limb(a, i) + (if negate_b { y ^ 0xffff_ffff } else { y }) + carry
+        out[i] = sum & 0xffff_ffff
+        carry = sum >> 32
+    }
+    let want_top: u64 = if out[3] >> 31 == 1 { 0xffff_ffff } else { 0 }
+    if out[4] != want_top { return .None }
+    .Some(I128.from_bits(out[3] << 32 | out[2], out[1] << 32 | out[0]))
+}
+
+priv fn limb(x: I128, i: u64) -> u64 {
+    let (hi, lo) = x.bits()
+    match i {
+        0 => lo & 0xffff_ffff
+        1 => lo >> 32
+        2 => hi & 0xffff_ffff
+        3 => hi >> 32
+        _ => if x.is_negative() { 0xffff_ffff } else { 0 }
+    }
+}
+
+/// Half the draws sit next to a boundary, where carries and signs go wrong.
+priv fn edge(mut t: std.Tape) -> u64 {
+    let near = [0u64, std.u64.MAX, SIGN, SIGN - 1, SMALL_MAX, SMALL_MIN, SMALL_MAX + 1, SMALL_MIN - 1]
+    if t.pick(2) == 0 { t.draw<u64>() } else { near[t.pick(8)] }
+}
+
+test "i128 add and sub match the oracle, including every overflow" {
+    verify.property(seed: 1, trials: 20_000) { mut t =>
+        let a = I128.from_bits(edge(mut t), edge(mut t))
+        let b = I128.from_bits(edge(mut t), edge(mut t))
+        same(try a.add(b), slow_sum(a, b, false)) && same(try a.sub(b), slow_sum(a, b, true))
+    }
+}
+
+test "i128 order agrees with the sign of the difference" {
+    verify.property(seed: 2, trials: 20_000) { mut t =>
+        let a = I128.from_bits(edge(mut t), edge(mut t))
+        let b = I128.from_bits(edge(mut t), edge(mut t))
+        match slow_sum(a, b, true) {
+            .Some(d) => a.less_than(b) == d.is_negative()
+            .None => a.less_than(b) == a.is_negative()
+        }
+    }
+}
+
+test "i128 survives encoding, small or wide" {
+    verify.property(seed: 3, trials: 5_000) { mut t =>
+        let x = I128.from_bits(if t.pick(2) == 0 { 0 } else { edge(mut t) }, edge(mut t))
+        provide { Memory } { I128.decode(x.encode()) == x }
+    }
+}
+
+test "symbols use the host's packing" {
+    // From `symbol_short!` in soroban-sdk 30.0.0.
+    assert Val.symbol("a").raw == (38 << 8) | 14
+    assert Val.symbol("_0").raw == (((1 << 6) | 2) << 8) | 14
+}
+
+priv fn big(x: I128) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(x.hi).shl(64).add(std.bigint.BigInt.from_u64(x.lo))
+}
+
+/// Up to `bits` bits long, often next to a power of two or full of ones.
+priv fn sized(mut t: std.Tape, bits: u64) -> I128 {
+    let n = t.pick(bits + 1)
+    let mask = if n == 0 { I128.zero() } else { minus(shl(I128.from_u64(1), n), I128.from_u64(1)) }
+    let noise = I128.from_bits(edge(mut t), edge(mut t))
+    match t.pick(4) {
+        0 => mask
+        1 => if n == bits { mask } else { plus(mask, I128.from_u64(1)) }
+        _ => I128.from_bits(noise.hi & mask.hi, noise.lo & mask.lo)
+    }
+}
+
+test "mul_div is exact" {
+    verify.property(seed: 4, trials: 200_000) { mut t =>
+        let d = sized(mut t, 126)
+        let b = sized(mut t, 127)
+        let a = if t.pick(3) == 0 && d != I128.zero() { minus(d, I128.from_u64(1)) } else { sized(mut t, 126) }
+        if !a.less_than(d) { return true }
+        big(I128.mul_div(a, b, d)) == (big(a).mul(big(b)).div(big(d)) ?? std.bigint.BigInt.zero())
+    }
+}
+
+test "times is exact or traps" {
+    verify.property(seed: 5, trials: 20_000) { mut t =>
+        let x = sized(mut t, 95)
+        let n = (edge(mut t) & 0xffff_ffff).to_u32()
+        big(x.times(n)) == big(x).mul(std.bigint.BigInt.from_u64(n.to_u64()))
+    }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap(|| { let _ = I128.from_bits(1 << 62, 0).times(2) })
+        std.test.expect_trap(|| { let _ = I128.from_bits(1 << 63, 0).times(1) })
+        std.test.expect_trap(|| { let _ = I128.from_bits(1 << 62, 0).times(4_000_000_000) })
+        std.test.expect_trap(|| { let _ = I128.mul_div(I128.from_u64(1), I128.from_u64(1), I128.from_u64(1)) })
+        std.test.expect_trap(|| { let _ = I128.mul_div(I128.from_u64(1), I128.from_u64(1), I128.from_bits(1 << 62, 0)) })
+    }
+}
+
+test "encoded numbers compare by value, whichever form they have" {
+    provide { Memory } {
+        let (small, big) = (U64Val.zero().next(), U64Val.decode(Control.u64_object(1 << 60)))
+        assert small.less_than(big) && !big.less_than(small) && !small.less_than(small)
+        // Nothing stops a caller from passing a small number as an object.
+        let one = U64Val.decode(Control.u64_object(1))
+        assert !small.less_than(one) && !one.less_than(small) && U64Val.zero().less_than(one)
+        let zero = I128Val.decode(Ints.i128_new(0, 0))
+        assert !zero.is_positive() && !I128Val.decode(I128.zero().encode()).is_positive()
+        assert I128Val.decode(Ints.i128_new(0, 1)).is_positive() && I128Val.decode(Ints.i128_new(1, 0)).is_positive()
+        assert !I128Val.decode(Ints.i128_new(SIGN, 0)).is_positive()
+        assert !I128Val.decode(I128.from_bits(std.u64.MAX, std.u64.MAX).encode()).is_positive()
+    }
+}

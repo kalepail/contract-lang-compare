@@ -1,0 +1,166 @@
+/// Holds a buyer's tokens until they are released to the seller or refunded.
+namespace escrow
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadAmount, BadDeadline, NotFound, NotOpen, TooEarly }
+
+pub fn Error.code(e: Error) -> u32 {
+    match e { .BadAmount => 1, .BadDeadline => 2, .NotFound => 3, .NotOpen => 4, .TooEarly => 5 }
+}
+
+/// Roles, so that the compiler can tell addresses apart.
+@derive(Copy)
+pub struct Buyer {}
+@derive(Copy)
+pub struct Seller {}
+@derive(Copy)
+pub struct Arbiter {}
+
+/// About 31 days of 5-second ledgers.
+priv const MONTH: u32 = 535_680
+
+priv const TOKEN: soroban.Instance<soroban.Token> =
+    soroban.Instance { key: soroban.Val.symbol("token"), lifetime: MONTH }
+priv const ARBITER: soroban.Instance<soroban.Address<Arbiter>> =
+    soroban.Instance { key: soroban.Val.symbol("arbiter"), lifetime: MONTH }
+priv const NEXT_ID: soroban.Instance<soroban.U64> =
+    soroban.Instance { key: soroban.Val.symbol("next_id"), lifetime: MONTH }
+priv const ESCROWS: soroban.Persistent<soroban.U64, soroban.Packed<Escrow>> =
+    soroban.Persistent { lifetime: MONTH }
+
+/// Event names.
+priv const OPEN: soroban.Val = soroban.Val.symbol("open")
+priv const RELEASE: soroban.Val = soroban.Val.symbol("release")
+priv const REFUND: soroban.Val = soroban.Val.symbol("refund")
+
+@derive(Copy, Eq, Show)
+pub enum State { Open, SellerPaid, BuyerRefunded }
+
+pub fn State.code(s: State) -> u32 { match s { .Open => 0, .SellerPaid => 1, .BuyerRefunded => 2 } }
+
+@derive(Copy)
+pub struct Escrow {
+    pub amount: soroban.Positive
+    pub buyer: soroban.Address<Buyer>
+    pub deadline: soroban.Timestamp
+    pub seller: soroban.Address<Seller>
+    pub state: State
+}
+
+/// The field names, in the order that `pack` and `unpack` use.
+priv const FIELDS: str = "amount,buyer,deadline,seller,state"
+
+pub fn Escrow.pack(e: Escrow) -> soroban.Packed<Escrow> needs { soroban.Objects } {
+    soroban.pack(FIELDS, [
+        e.amount.to_val(), e.buyer.to_val(), e.deadline.to_val(), e.seller.to_val(), e.state.code().to_val(),
+    ])
+}
+
+/// An escrow that was open when it was read, and its place in storage. Only `find_open` makes one.
+/// Being `linear`, it ends in exactly one `close` or `leave`.
+priv linear struct OpenEscrow { priv id: soroban.U64, priv e: Escrow, priv slot: soroban.Slot<soroban.Packed<Escrow>> }
+
+/// Why an escrow ends, which decides who is paid. Each reason carries its proof.
+@derive(Copy)
+priv enum Ending {
+    /// The buyer releases the money to the seller.
+    Released(soroban.Authorized<Buyer>)
+    /// The deadline has passed, so the buyer gets it back.
+    Expired(soroban.Passed)
+    ToSeller(soroban.Authorized<Arbiter>)
+    ToBuyer(soroban.Authorized<Arbiter>)
+}
+
+/// The host runs this once, when the contract is created.
+pub fn init(token: soroban.Token, arbiter: soroban.Address<Arbiter>) needs { soroban.Change } {
+    let by = soroban.Permit.constructor()
+    TOKEN.set(by, token)
+    ARBITER.set(by, arbiter)
+    NEXT_ID.set(by, soroban.U64.zero())
+}
+
+pub fn get(id: soroban.U64) -> soroban.Packed<Escrow> needs { soroban.View } fails { Error } {
+    ESCROWS.get(id) ?? fail .NotFound
+}
+
+priv fn find_open(id: soroban.U64) -> OpenEscrow needs { soroban.View } fails { Error } {
+    let (found, slot) = ESCROWS.edit(id)
+    let .Some(packed) = found else { slot.keep(); fail .NotFound }
+    let f = [soroban.Val.unit(); 5]
+    packed.unpack(FIELDS, mut f)
+    let state: u32 = soroban.Stored.from_val(f[4])
+    if state != State.Open.code() { slot.keep(); fail .NotOpen }
+    let e = Escrow {
+        amount: soroban.Positive.from_val(f[0])
+        buyer: soroban.Address.from_val(f[1])
+        deadline: soroban.Timestamp.from_val(f[2])
+        seller: soroban.Address.from_val(f[3])
+        state: .Open
+    }
+    OpenEscrow { id, e, slot: move slot }
+}
+
+priv fn OpenEscrow.leave(move o: OpenEscrow) {
+    let OpenEscrow { slot, .. } = move o
+    slot.keep()
+}
+
+/// The one place that pays out. The new state is stored before the token runs.
+priv fn OpenEscrow.close(move o: OpenEscrow, why: Ending) needs { soroban.Change } {
+    let OpenEscrow { id, e, slot } = move o
+    let by = match why {
+        .Released(buyer) => buyer.permit()
+        .Expired(passed) => passed.permit()
+        .ToSeller(arbiter) | .ToBuyer(arbiter) => arbiter.permit()
+    }
+    let token = TOKEN.get()
+    match why {
+        .Released(_) | .ToSeller(_) => {
+            slot.save(by, Escrow { state: .SellerPaid, ..e }.pack())
+            token.pay(by, e.seller, e.amount)
+            soroban.publish([RELEASE, id.to_val()], e.amount.to_val())
+        }
+        .Expired(_) | .ToBuyer(_) => {
+            slot.save(by, Escrow { state: .BuyerRefunded, ..e }.pack())
+            token.pay(by, e.buyer, e.amount)
+            soroban.publish([REFUND, id.to_val()], e.amount.to_val())
+        }
+    }
+}
+
+pub fn open(
+    buyer: soroban.Address<Buyer>, seller: soroban.Address<Seller>, asked: soroban.Unchecked,
+    deadline: soroban.Timestamp,
+) -> soroban.U64 needs { soroban.Change } fails { Error } {
+    let amount = asked.positive() ?? fail .BadAmount
+    if deadline.has_passed() { fail .BadDeadline }
+    let signed = buyer.authorize()
+
+    let (id, counter) = NEXT_ID.edit()
+    counter.save(signed.permit(), id.next())
+    ESCROWS.insert(signed.permit(), id, Escrow { amount, buyer, deadline, seller, state: .Open }.pack())
+    TOKEN.get().pull(signed, amount)
+    soroban.publish([OPEN, id.to_val()], amount.to_val())
+    id
+}
+
+pub fn release(id: soroban.U64) needs { soroban.Change } fails { Error } {
+    let o = find_open(id)?
+    let buyer = o.e.buyer.authorize()
+    o.close(.Released(buyer))
+}
+
+/// After the deadline anyone may send the buyer's tokens back.
+pub fn refund(id: soroban.U64) needs { soroban.Change } fails { Error } {
+    let o = find_open(id)?
+    let passed = try { o.e.deadline.require_passed()? } catch {
+        soroban.NotYet {} => { o.leave(); fail .TooEarly }
+    }
+    o.close(.Expired(passed))
+}
+
+pub fn resolve(id: soroban.U64, to_seller: bool) needs { soroban.Change } fails { Error } {
+    let o = find_open(id)?
+    let arbiter = ARBITER.get().authorize()
+    o.close(if to_seller { .ToSeller(arbiter) } else { .ToBuyer(arbiter) })
+}

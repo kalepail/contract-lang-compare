@@ -1,0 +1,85 @@
+test "quote takes the fee from the input and rounds down" {
+    assert quote(1000i128, 1000i128, 100i128, 0) == 90i128
+    assert quote(1000i128, 1000i128, 100i128, 30) == 90i128
+    assert quote(1000000i128, 2000000i128, 5000i128, 30) == 9920i128
+    assert quote(1i128, 1i128, 1i128, 0) == 0i128
+    assert quote(5i128, 7i128, 3i128, 10000) == 0i128
+    assert quote(5i128, 7i128, 3i128, 9999) == 0i128
+}
+
+// Expected values from Python's unlimited integers.
+test "quote is exact at the limits" {
+    let top = 1298074214633706907132624082305024i128
+    assert quote(top, top, top, 0) == 649037107316853453566312041152512i128
+    assert quote(top, top, top, 30) == 648062089128595786885942018056138i128
+    assert quote(1i128, top, top, 0) == 1298074214633706907132624082305023i128
+    assert quote(top, 1i128, top, 0) == 0i128
+    assert quote(top, top, 1i128, 1) == 0i128
+    assert quote(top, top, 2i128, 1) == 1i128
+}
+
+test "bad input comes before too big" {
+    let top = 1298074214633706907132624082305024i128
+    let over = top + 1i128
+    assert quote(0i128, 1i128, 1i128, 0) fails BadInput
+    assert quote(1i128, 0i128, 1i128, 0) fails BadInput
+    assert quote(1i128, 1i128, 0i128, 0) fails BadInput
+    assert quote(-1i128, 1i128, 1i128, 0) fails BadInput
+    assert quote(1i128, -1i128, 1i128, 0) fails BadInput
+    assert quote(1i128, 1i128, -1i128, 0) fails BadInput
+    assert quote(1i128, 1i128, 1i128, 10001) fails BadInput
+    assert quote(1i128, 1i128, 1i128, 4294967295) fails BadInput
+    assert quote(over, 1i128, 1i128, 0) fails TooBig
+    assert quote(1i128, over, 1i128, 0) fails TooBig
+    assert quote(1i128, 1i128, over, 0) fails TooBig
+    assert quote(170141183460469231731687303715884105727i128, 1i128, 1i128, 0) fails TooBig
+    assert quote(over, 1i128, 1i128, 10001) fails BadInput
+    assert quote(over, over, 0i128, 0) fails BadInput
+    assert quote(over, 0i128, 1i128, 0) fails BadInput
+}
+
+// Random inputs of up to 110 bits; expected values from Python.
+test "quote agrees with unlimited precision" {
+    assert quote(1585446675937841369i128, 80333213865199237406071952733878i128, 60468603905307201125832094507677i128, 5) == 80333213865197130068833608181704i128
+    assert quote(14337340360533389439i128, 938731174434522642976826842374610i128, 14653714999476281976i128, 1) == 474464230326463633330683475222048i128
+    assert quote(5302183279635131074i128, 9158932120814846641i128, 882397540867i128, 100) == 1509000962127i128
+    assert quote(948411585242i128, 17667022505403259338i128, 386903473195i128, 30) == 5108049215877330229i128
+    assert quote(3363632360838974560i128, 21133999205530748762i128, 788844306930457892402014968i128, 2056) == 21133999092092457657i128
+    assert quote(15i128, 134402189029054187195166882260004i128, 494784806682150597397002326166796i128, 30) == 134402189029054187195166882259999i128
+    assert quote(225331219090291006220154531i128, 27719867413044405281i128, 14869525402085562120i128, 30) == 1823736202400i128
+    assert quote(330830803210i128, 1231520997797948529105992712335575i128, 35263792490182210344200319i128, 1683) == 1231520997797934637513281636676209i128
+    assert quote(428945869690i128, 4645532327935121619i128, 24460185382869319438i128, 9999) == 4644717807322076009i128
+    assert quote(780567021595i128, 48528085160845692912217234522076i128, 10189419468084826734765456038803i128, 5) == 48528085160845692908497849703102i128
+    assert quote(1018566893167420798872125739580949i128, 624767235838164496593453641370965i128, 393024727118743501378300488977134i128, 5) == 173889080750091002362377895956678i128
+    assert quote(1158057833874781718700039711i128, 17570599894180597409i128, 209576214154500391149328735345140i128, 7070) == 17570268534977853950i128
+    assert quote(21795776132127940672i128, 931233852500i128, 31367165472220833054i128, 100) == 547180021764i128
+    assert quote(6i128, 440192585723701744515938223801003i128, 235073949672308711276351092734557i128, 100) == 440192585723701744515938223800991i128
+    assert quote(7i128, 275907881264846048588383931128411i128, 451203548716287547164687887277231i128, 5) == 275907881264846048588383931128406i128
+    assert quote(3i128, 3011366830532265462i128, 798767i128, 100) == 3011355406275363317i128
+}
+
+test "primes counts primes up to and including n" {
+    let expected = [0, 0, 1, 2, 2, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 10, 10]
+    for i in 31 { assert primes(i) == expected[i] }
+    assert primes(100) == 25
+    assert primes(121) == 30
+    assert primes(1000) == 168
+    assert primes(10000) == 1229
+}
+
+test "wrong argument types fail" {
+    assert fails(invoke_at(self, 'primes', 10u64)) != unit
+    assert fails(invoke_at(self, 'primes', 10i32)) != unit
+    assert fails(invoke_at(self, 'primes', 10i128)) != unit
+    assert fails(invoke_at(self, 'primes', unit)) != unit
+    assert fails(invoke_at(self, 'primes', true)) != unit
+    assert fails(invoke_at(self, 'quote', 10u128, 10i128, 10i128, 0)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10u128, 10i128, 0)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10i128, 10u128, 0)) != unit
+    assert fails(invoke_at(self, 'quote', 10, 10i128, 10i128, 0)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10u64, 10i128, 0)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10i128, 10i256, 0)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10i128, 10i128, 0u64)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10i128, 10i128, 0i32)) != unit
+    assert fails(invoke_at(self, 'quote', 10i128, 10i128, 10i128, unit)) != unit
+}

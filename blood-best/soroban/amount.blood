@@ -1,0 +1,62 @@
+/// Token amounts. SEP-41 passes them as i128, so a caller can send a negative one. An argument starts
+/// as an `Unchecked`, which can do nothing until it's checked.
+namespace soroban
+
+/// Some i128 from a caller, in the host's own form.
+@derive(Copy)
+pub struct Unchecked { priv val: Val }
+/// Zero or more. Its arithmetic can't wrap or go below zero, and the compiler makes callers handle that.
+@derive(Copy)
+pub struct Amount { priv val: Val }
+/// One or more.
+@derive(Copy)
+pub struct Positive { priv val: Val }
+
+/// More was taken than there is.
+@derive(Copy, Eq, Show)
+pub struct Insufficient {}
+
+priv fn i128_val(v: Val) -> Val {
+    assert v.tag() == TAG_I128_SMALL || v.tag() == TAG_I128_OBJECT
+    v
+}
+impl Stored for Unchecked {
+    fn to_val(x: Unchecked) -> Val { x.val }
+    fn from_val(v: Val) -> Unchecked { Unchecked { val: i128_val(v) } }
+}
+/// `from_val` trusts the sign: it reads what a contract stored, and contracts store checked amounts.
+impl Stored for Amount {
+    fn to_val(x: Amount) -> Val { x.val }
+    fn from_val(v: Val) -> Amount { Amount { val: i128_val(v) } }
+}
+impl Stored for Positive {
+    fn to_val(x: Positive) -> Val { x.val }
+    fn from_val(v: Val) -> Positive { Positive { val: i128_val(v) } }
+}
+
+/// -1, 0 or 1. Shifted left, a small i128 keeps its order.
+priv fn sign_of(v: Val) -> i64 needs { Objects } {
+    if v.tag() == TAG_I128_OBJECT { return Objects.compare(v, Val { raw: TAG_I128_SMALL }) }
+    let body = (v.raw >> 8 << 8).to_i64()
+    if body < 0 { -1 } else if body == 0 { 0 } else { 1 }
+}
+pub fn Unchecked.amount(x: Unchecked) -> Option<Amount> needs { Objects } {
+    if sign_of(x.val) < 0 { .None } else { .Some(Amount { val: x.val }) }
+}
+pub fn Unchecked.positive(x: Unchecked) -> Option<Positive> needs { Objects } {
+    if sign_of(x.val) <= 0 { .None } else { .Some(Positive { val: x.val }) }
+}
+
+pub fn Amount.zero() -> Amount { Amount { val: Val { raw: TAG_I128_SMALL } } }
+pub fn Amount.plus(a: Amount, b: Amount) -> Amount needs { Objects } fails { Overflow } {
+    Amount { val: I128.decode(a.val).add(I128.decode(b.val))?.encode() }
+}
+/// Fails unless `b` is at most `a`.
+pub fn Amount.minus(a: Amount, b: Amount) -> Amount needs { Objects } fails { Insufficient } {
+    // Neither is negative, so this can't overflow: a negative result says that `b` was more.
+    let left = try { I128.decode(a.val).sub(I128.decode(b.val))? } catch { Overflow {} => fail Insufficient {} }
+    if left.is_negative() { fail Insufficient {} }
+    Amount { val: left.encode() }
+}
+/// For arithmetic. The result can be negative.
+pub fn Unchecked.i128(x: Unchecked) -> I128 needs { Objects } { I128.decode(x.val) }

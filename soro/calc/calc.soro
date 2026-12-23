@@ -1,0 +1,42 @@
+/// Two pure functions.
+contract Calc {
+    errors {
+        /// A reserve or the amount isn't positive, or the fee is over 10000.
+        BadInput = 1,
+        /// A reserve or the amount is over 2^110.
+        TooBig = 2
+    }
+
+    const BPS = 10_000
+    const MAX = 1_298_074_214_633_706_907_132_624_082_305_024i128 // 2^110
+
+    /// The output of a constant-product swap, with the fee taken from the input. Rounds down.
+    pub view fn quote(reserve_in: i128, reserve_out: i128, amount_in: i128, fee_bps: u32) -> i128 throws Error {
+        check reserve_in > 0i128 && reserve_out > 0i128 && amount_in > 0i128 && fee_bps <= BPS else BadInput
+        check reserve_in <= MAX && reserve_out <= MAX && amount_in <= MAX else TooBig
+        // `net` and the divisor stay under 2^125. Only the product needs more than 128 bits.
+        let net = amount_in * wide(BPS - fee_bps)
+        return mul_div(net, reserve_out, reserve_in * wide(BPS) + net)
+    }
+
+    /// How many primes are at most `n`, by trial division.
+    pub view fn primes(n: u32) -> u32 {
+        return if n < 2 { 0 } else { repeat(n - 1, 0, count) }
+    }
+
+    // `i` counts from 0, so the candidate is `i + 2`.
+    view fn count(found: u32, i: u32) -> u32 {
+        let k = i + 2
+        return if repeat_while(k, k, undecided, divide) == 0 { found } else { found + 1 }
+    }
+
+    // `left` is the candidate, or 0 once a divisor was found. The divisor is `i + 2`.
+    view fn undecided(left: u32, i: u32) -> bool {
+        let d = i + 2
+        return d * d <= left
+    }
+
+    view fn divide(left: u32, i: u32) -> u32 {
+        return if left % (i + 2) == 0 { 0 } else { left }
+    }
+}

@@ -1,0 +1,46 @@
+// The same token as ../../rust/token, for comparison.
+contract Token {
+    errors { NegativeAmount = 1, InsufficientBalance = 2, Overflow = 3 }
+
+    const MAX = 170141183460469231731687303715884105727i128
+    const TTL_THRESHOLD = 518_400
+    const TTL_EXTEND_TO = 535_680
+
+    instance owner: Address key 'admin'
+    persistent balances[user: Address]: i128 key user
+
+    init(admin: Address) { write owner = admin }
+
+    pub view fn balance(of: Address) -> i128 { return read balances[of] ?? 0i128 }
+
+    fn set_balance(user: Address, amount: i128) {
+        write balances[user] = amount
+        extend balances[user] to TTL_EXTEND_TO threshold TTL_THRESHOLD
+    }
+
+    fn credit(user: Address, amount: i128) {
+        let held = balance(user)
+        // Plain `+` would trap. This keeps the numbered error that the other versions return.
+        check held <= MAX - amount else Overflow
+        set_balance(user, held + amount)
+    }
+
+    pub fn mint(to: Address, amount: i128) throws Error {
+        auth (read owner else trap)
+        check amount >= 0i128 else NegativeAmount
+        credit(to, amount)
+        extend instance to TTL_EXTEND_TO threshold TTL_THRESHOLD
+        emit(topics: ['mint', to], data: amount)
+    }
+
+    pub fn transfer(from: Address, to: Address, amount: i128) throws Error {
+        auth from
+        check amount >= 0i128 else NegativeAmount
+        let held = balance(from)
+        check held >= amount else InsufficientBalance
+        set_balance(from, held - amount)
+        credit(to, amount)
+        extend instance to TTL_EXTEND_TO threshold TTL_THRESHOLD
+        emit(topics: ['transfer', from, to], data: amount)
+    }
+}

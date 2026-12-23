@@ -1,0 +1,43 @@
+namespace calc
+
+priv fn n(x: u64) -> soroban.I128 { soroban.I128.from_u64(x) }
+
+test "quote takes the fee and rounds down" {
+    assert quote(n(1000), n(1000), n(100), 30)? == n(90)
+    assert quote(n(1000), n(1000), n(100), 10_000)? == n(0)
+    assert quote(n(1), n(3), n(2), 0)? == n(2)
+}
+
+test "quote is exact at the limit" {
+    // Equal reserves and input without a fee pay out half: 2^109.
+    assert quote(LIMIT, LIMIT, LIMIT, 0)? == soroban.I128.from_bits(1 << 45, 0)
+}
+
+test "bad input comes before too big" {
+    let above = LIMIT.add(n(1))?
+    let below = n(0).sub(n(1))?
+    for bad in [n(0), below] {
+        assert (try quote(bad, above, above, 0)) is .Err(.BadInput)
+        assert (try quote(above, bad, above, 0)) is .Err(.BadInput)
+        assert (try quote(above, above, bad, 0)) is .Err(.BadInput)
+    }
+    assert (try quote(n(1), n(1), above, 10_001)) is .Err(.BadInput)
+    assert (try quote(above, n(1), n(1), 0)) is .Err(.TooBig)
+    assert (try quote(n(1), above, n(1), 0)) is .Err(.TooBig)
+    assert (try quote(n(1), n(1), above, 0)) is .Err(.TooBig)
+}
+
+/// For q = floor(net * out / total): q * total <= net * out < (q + 1) * total. In u64, with small numbers.
+test "quote is the floor" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let (a, b, x) = (t.uint_span(1, 100_000), t.uint_span(1, 100_000), t.uint_span(1, 100_000))
+        let fee = t.uint_span(0, 10_000)
+        let net = x * (10_000 - fee)
+        (try quote(n(a), n(b), n(x), fee.to_u32())) == .Ok(n(net * b / (a * 10_000 + net)))
+    }
+}
+
+test "primes counts" {
+    let known: [(u32, u32); 9] = [(0, 0), (1, 0), (2, 1), (3, 2), (4, 2), (9, 4), (10, 4), (100, 25), (1000, 168)]
+    for k in known { assert primes(k.0) == k.1 }
+}

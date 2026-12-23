@@ -1,0 +1,110 @@
+namespace escrow
+
+priv fn n(x: u64) -> soroban.I128 { soroban.I128.from_u64(x) }
+/// `x` as a caller sends it.
+priv fn sent(x: u64) -> soroban.Unchecked needs { soroban.Control } { soroban.Unchecked.fake(n(x)) }
+priv fn at(x: u64) -> soroban.Timestamp needs { soroban.Control } { soroban.Timestamp.fake(x) }
+
+@derive(Copy)
+priv struct People { buyer: soroban.Address<Buyer>, seller: soroban.Address<Seller>, arbiter: soroban.Address<Arbiter> }
+
+/// A new contract at time 100, and a buyer with 1,000 tokens.
+priv fn start() -> People needs { soroban.Change, soroban.Control } {
+    let p = People { buyer: soroban.Address.fake(1), seller: soroban.Address.fake(2), arbiter: soroban.Address.fake(3) }
+    init(soroban.Token.fake(), p.arbiter)
+    soroban.Control.set_time(at(100))
+    p.buyer.give(n(1000))
+    p
+}
+priv fn state_of(id: soroban.U64) -> u32 needs { soroban.View } fails { Error } { unpack(get(id)?).state }
+priv fn balances_are(p: People, buyer: u64, seller: u64, here: u64) -> bool needs { soroban.Control } {
+    p.buyer.held() == n(buyer) && p.seller.held() == n(seller) && soroban.held_here() == n(here)
+}
+priv fn last_event_is(name: str, id: soroban.U64, amount: u64) -> bool needs { soroban.Objects, soroban.Control } {
+    let e = soroban.Control.event(soroban.Control.event_count() - 1)
+    e.topics.len() == 2 && e.topics[0] == soroban.Val.symbol(name) && e.topics[1] == id.to_val()
+        && soroban.I128.decode(e.data) == n(amount)
+}
+
+test "the buyer releases to the seller, once" {
+    provide { soroban.Memory } {
+        let p = start()
+        p.buyer.sign()
+        let id = open(p.buyer, p.seller, sent(300), at(200))?
+        assert id.to_val() == soroban.U64.zero().to_val()
+        assert balances_are(p, 700, 0, 300) && last_event_is("open", id, 300) && state_of(id)? == 0
+        release(id)?
+        assert balances_are(p, 700, 300, 0) && last_event_is("release", id, 300) && state_of(id)? == 1
+        assert (try release(id)) is .Err(.NotOpen)
+        assert (try resolve(id, false)) is .Err(.NotOpen)
+        soroban.Control.set_time(at(200))
+        assert (try refund(id)) is .Err(.NotOpen)
+        assert balances_are(p, 700, 300, 0)
+    }
+}
+
+test "anyone refunds, from the exact second of the deadline" {
+    provide { soroban.Memory } {
+        let p = start()
+        p.buyer.sign()
+        let id = open(p.buyer, p.seller, sent(300), at(200))?
+        soroban.Control.unsign_all()
+        soroban.Control.set_time(at(199))
+        assert (try refund(id)) is .Err(.TooEarly)
+        soroban.Control.set_time(at(200))
+        refund(id)?
+        assert balances_are(p, 1000, 0, 0) && last_event_is("refund", id, 300) && state_of(id)? == 2
+    }
+}
+
+test "the arbiter pays either side, and ids count up" {
+    provide { soroban.Memory } {
+        let p = start()
+        p.buyer.sign()
+        let first = open(p.buyer, p.seller, sent(10), at(200))?
+        let second = open(p.buyer, p.seller, sent(20), at(200))?
+        assert second.to_val() == first.next().to_val()
+        soroban.Control.unsign_all()
+        p.arbiter.sign()
+        resolve(second, true)?
+        assert balances_are(p, 970, 20, 10) && last_event_is("release", second, 20) && state_of(first)? == 0
+        resolve(first, false)?
+        assert balances_are(p, 980, 20, 0) && last_event_is("refund", first, 10) && state_of(first)? == 2
+    }
+}
+
+test "bad arguments are typed errors, in the order of the spec" {
+    provide { soroban.Memory } {
+        let p = start()
+        p.buyer.sign()
+        assert (try open(p.buyer, p.seller, sent(0), at(100))) is .Err(.BadAmount)
+        let minus_one = soroban.Unchecked.fake(n(0).sub(n(1))?)
+        assert (try open(p.buyer, p.seller, minus_one, at(200))) is .Err(.BadAmount)
+        assert (try open(p.buyer, p.seller, sent(1), at(100))) is .Err(.BadDeadline)
+        let none = soroban.U64.zero()
+        assert (try get(none)) is .Err(.NotFound)
+        assert (try release(none)) is .Err(.NotFound)
+        assert (try refund(none)) is .Err(.NotFound)
+        assert (try resolve(none, true)) is .Err(.NotFound)
+        assert open(p.buyer, p.seller, sent(1), at(101))?.to_val() == none.to_val()
+    }
+}
+
+test "only the right person's signature counts" {
+    provide { soroban.Memory, std.test.TrapChild } {
+        let p = start()
+        p.seller.sign()
+        p.arbiter.sign()
+        std.test.expect_trap(|| { let _ = try open(p.buyer, p.seller, sent(1), at(200)) })
+        p.buyer.sign()
+        let id = open(p.buyer, p.seller, sent(1), at(200))?
+        soroban.Control.unsign_all()
+        p.seller.sign()
+        p.arbiter.sign()
+        std.test.expect_trap(|| { let _ = try release(id) })
+        soroban.Control.unsign_all()
+        p.seller.sign()
+        p.buyer.sign()
+        std.test.expect_trap(|| { let _ = try resolve(id, true) })
+    }
+}

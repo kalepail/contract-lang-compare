@@ -1,0 +1,13 @@
+{
+  "protocol": 30,
+  "functions": [
+    {"name": "__constructor", "in": [["token", "address"], ["arbiter", "address"]], "out": null},
+    {"name": "open", "symbol": "open_escrow", "in": [["buyer", "address"], ["seller", "address"], ["amount", "i128"], ["deadline", "u64"]], "out": "result<u64,Error>"},
+    {"name": "release", "in": [["id", "u64"]], "out": "result<Error>"},
+    {"name": "refund", "in": [["id", "u64"]], "out": "result<Error>"},
+    {"name": "resolve", "in": [["id", "u64"], ["to_seller", "bool"]], "out": "result<Error>"},
+    {"name": "get", "in": [["id", "u64"]], "out": "result<Escrow,Error>"}
+  ],
+  "structs": {"Escrow": {"amount": "i128", "buyer": "address", "deadline": "u64", "seller": "address", "state": "u32"}},
+  "errors": {"Error": {"BadAmount": 1, "BadDeadline": 2, "NotFound": 3, "NotOpen": 4, "TooEarly": 5}}
+}

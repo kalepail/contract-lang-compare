@@ -1,0 +1,122 @@
+/// Blood has no 128-bit integer, and Stellar token amounts are i128. This is the smallest type
+/// that covers them: two's complement, checked, with no wrapping operation to call by mistake.
+namespace soroban
+
+@derive(Copy, Eq, Show)
+pub struct I128 { priv hi: u64, priv lo: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Overflow {}
+
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+pub fn I128.zero() -> I128 { I128 { hi: 0, lo: 0 } }
+pub fn I128.from_u64(n: u64) -> I128 { I128 { hi: 0, lo: n } }
+/// `hi` holds the sign: this is the two's complement bit pattern.
+pub fn I128.from_bits(hi: u64, lo: u64) -> I128 { I128 { hi, lo } }
+pub fn I128.bits(x: I128) -> (u64, u64) { (x.hi, x.lo) }
+pub fn I128.is_negative(x: I128) -> bool { x.hi & SIGN != 0 }
+
+pub fn I128.is_positive(x: I128) -> bool { x.hi & SIGN == 0 && x.hi | x.lo != 0 }
+
+/// Signed order: flipping the sign bit turns it into unsigned order.
+pub fn I128.less_than(a: I128, b: I128) -> bool {
+    let (ah, bh) = (a.hi ^ SIGN, b.hi ^ SIGN)
+    if ah == bh { a.lo < b.lo } else { ah < bh }
+}
+
+pub fn I128.add(a: I128, b: I128) -> I128 fails { Overflow } {
+    let (lo, carry) = std.u64.carrying_add(a.lo, b.lo, false)
+    let (hi, _) = std.u64.carrying_add(a.hi, b.hi, carry)
+    // Overflow exactly when both inputs share a sign that the result lost.
+    if (a.hi ^ hi) & (b.hi ^ hi) & SIGN != 0 { fail Overflow {} }
+    I128 { hi, lo }
+}
+
+pub fn I128.sub(a: I128, b: I128) -> I128 fails { Overflow } {
+    let (lo, borrow) = std.u64.borrowing_sub(a.lo, b.lo, false)
+    let (hi, _) = std.u64.borrowing_sub(a.hi, b.hi, borrow)
+    if (a.hi ^ b.hi) & (a.hi ^ hi) & SIGN != 0 { fail Overflow {} }
+    I128 { hi, lo }
+}
+
+/// Traps on a negative `x` and on overflow.
+pub fn I128.times(x: I128, n: u32) -> I128 {
+    let low = x.lo.mul_wide(n.to_u64())
+    let hi = x.hi * n.to_u64() + low.hi
+    assert (x.hi | hi) & SIGN == 0
+    I128 { hi, lo: low.lo }
+}
+
+/// floor(a * b / d), exactly, though `a * b` may need 256 bits. Wants 0 <= a < d < 2^126 and b >= 0,
+/// and traps otherwise. The result is then at most `b`.
+///
+/// Long division, 28 bits of `b` at a time from the top. After each digit, with `b'` the digits so
+/// far: a * b' == q * d + r, and 0 <= r < d.
+pub fn I128.mul_div(a: I128, b: I128, d: I128) -> I128 {
+    assert !a.is_negative() && !b.is_negative() && a.less_than(d) && d.hi >> 62 == 0
+    // Scaling both leaves the quotient alone, and puts the top bit of `d` at bit 125.
+    let scale = (if d.hi != 0 { d.hi.leading_zeros() } else { 64 + d.lo.leading_zeros() }) - 2
+    let (a, d) = (shl(a, scale), shl(d, scale))
+    let (q, r) = (I128.zero(), I128.zero())
+    for step in 0..5 {
+        let digit = shr(b, 112 - 28 * step) & 0x0fff_ffff
+        // Guess the next digit of `q` from the top 32 bits of each number, rounded so that it's
+        // never too big. It is at most 1 too small: rounding loses under 1/4 in the dividend, under
+        // 1/4 in the divisor, and under 1 in the division.
+        let guess = ((r.hi >> 30 << 28) + (a.hi >> 30) * digit) / ((d.hi >> 30) + 1)
+        // The products wrap past 128 bits, but the difference is below 1.5 * d, so it comes out right.
+        r = minus(plus(shl(r, 28), scaled(a, digit)), scaled(d, guess))
+        q = plus(shl(q, 28), I128.from_u64(guess))
+        if !r.less_than(d) {
+            r = minus(r, d)
+            q = plus(q, I128.from_u64(1))
+        }
+    }
+    q
+}
+
+// Arithmetic modulo 2^128, for `mul_div` only.
+@overflow(wrap)
+priv fn plus(a: I128, b: I128) -> I128 {
+    let lo = a.lo + b.lo
+    I128 { hi: a.hi + b.hi + (if lo < a.lo { 1 } else { 0 }), lo }
+}
+@overflow(wrap)
+priv fn minus(a: I128, b: I128) -> I128 {
+    I128 { hi: a.hi - b.hi - (if a.lo < b.lo { 1 } else { 0 }), lo: a.lo - b.lo }
+}
+@overflow(wrap)
+priv fn scaled(x: I128, n: u64) -> I128 { I128 { hi: x.hi * n + x.lo.mul_hi(n), lo: x.lo * n } }
+/// `n` is below 128.
+priv fn shl(x: I128, n: u64) -> I128 {
+    if n == 0 { x }
+    else if n >= 64 { I128 { hi: x.lo << (n - 64), lo: 0 } }
+    else { I128 { hi: x.hi << n | x.lo >> (64 - n), lo: x.lo << n } }
+}
+/// The low 64 bits of `x >> n`, for `n` below 128.
+priv fn shr(x: I128, n: u64) -> u64 {
+    if n == 0 { x.lo } else if n >= 64 { x.hi >> (n - 64) } else { x.hi << (64 - n) | x.lo >> n }
+}
+
+priv const SMALL_MAX: u64 = 0x007f_ffff_ffff_ffff
+priv const SMALL_MIN: u64 = 0xff80_0000_0000_0000
+
+/// Values in 56 signed bits travel inside the `Val`, as every SDK sends them. Bigger ones are objects.
+pub fn I128.encode(x: I128) -> Val needs { Ints } {
+    let small = (x.hi == 0 && x.lo <= SMALL_MAX) || (x.hi == std.u64.MAX && x.lo >= SMALL_MIN)
+    if small { Val { raw: (x.lo << 8) | TAG_I128_SMALL } } else { Ints.i128_new(x.hi, x.lo) }
+}
+
+/// Traps unless `v` is an i128.
+pub fn I128.decode(v: Val) -> I128 needs { Ints } {
+    if v.tag() == TAG_I128_OBJECT { I128 { hi: Ints.i128_hi(v), lo: Ints.i128_lo(v) } } else { i128_from_small(v) }
+}
+
+priv fn i128_from_small(v: Val) -> I128 {
+    assert v.tag() == TAG_I128_SMALL
+    let body = v.raw >> 8
+    // Sign-extend from bit 55.
+    if body & 0x0080_0000_0000_0000 == 0 { I128 { hi: 0, lo: body } }
+    else { I128 { hi: std.u64.MAX, lo: body | 0xff00_0000_0000_0000 } }
+}

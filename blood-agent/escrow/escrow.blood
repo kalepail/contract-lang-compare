@@ -1,0 +1,157 @@
+/// Holds a buyer's tokens until they are released to the seller or refunded.
+namespace escrow
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadAmount, BadDeadline, NotFound, NotOpen, TooEarly }
+
+pub fn Error.code(e: Error) -> u32 {
+    match e { .BadAmount => 1, .BadDeadline => 2, .NotFound => 3, .NotOpen => 4, .TooEarly => 5 }
+}
+
+/// About 31 days of 5-second ledgers. Every write renews the full lifetime.
+priv const LIFETIME: u32 = 535_680
+
+/// Instance storage. Escrows are in persistent storage, each under its id.
+priv const TOKEN: soroban.Val = soroban.Val.symbol("token")
+priv const ARBITER: soroban.Val = soroban.Val.symbol("arbiter")
+priv const NEXT_ID: soroban.Val = soroban.Val.symbol("next_id")
+
+/// Event names.
+priv const OPEN: soroban.Val = soroban.Val.symbol("open")
+priv const RELEASE: soroban.Val = soroban.Val.symbol("release")
+priv const REFUND: soroban.Val = soroban.Val.symbol("refund")
+
+/// Values of `Escrow.state`.
+priv const IS_OPEN: u32 = 0
+priv const SELLER_PAID: u32 = 1
+priv const BUYER_REFUNDED: u32 = 2
+
+@derive(Copy)
+pub struct Escrow {
+    pub amount: soroban.I128Val
+    pub buyer: soroban.Address
+    pub deadline: soroban.U64Val
+    pub seller: soroban.Address
+    pub state: u32
+}
+
+/// The field names, in the order that `encode` and `decode` use.
+priv const FIELDS: str = "amount,buyer,deadline,seller,state"
+
+pub fn Escrow.encode(e: Escrow) -> soroban.Val needs { soroban.Structs } {
+    soroban.Structs.pack(FIELDS, [
+        e.amount.to_val(), soroban.Val.from_address(e.buyer), e.deadline.to_val(),
+        soroban.Val.from_address(e.seller), soroban.Val.from_u32(e.state),
+    ])
+}
+
+pub fn Escrow.decode(v: soroban.Val) -> Escrow needs { soroban.Structs } {
+    let f = [soroban.Val.unit(); 5]
+    soroban.Structs.unpack(v, FIELDS, mut f)
+    Escrow {
+        amount: soroban.I128Val.decode(f[0])
+        buyer: soroban.Address.decode(f[1])
+        deadline: soroban.U64Val.decode(f[2])
+        seller: soroban.Address.decode(f[3])
+        state: f[4].to_u32()
+    }
+}
+
+/// The host runs this once, when the contract is created.
+pub fn init(token: soroban.Address, arbiter: soroban.Address) needs { soroban.Write } {
+    soroban.Write.put(TOKEN, soroban.Val.from_address(token), .Instance)
+    soroban.Write.put(ARBITER, soroban.Val.from_address(arbiter), .Instance)
+    soroban.Write.put(NEXT_ID, soroban.U64Val.zero().to_val(), .Instance)
+}
+
+priv fn next_id() -> soroban.U64Val needs { soroban.Read } {
+    soroban.U64Val.decode(soroban.Read.must_get(NEXT_ID, .Instance))
+}
+
+/// Stores an escrow and renews its lifetime, and the contract's: it takes both to pay out.
+priv fn save(id: soroban.U64Val, e: Escrow) needs { soroban.Write, soroban.Structs } {
+    soroban.Write.put(id.to_val(), e.encode(), .Persistent)
+    soroban.Write.keep_alive(id.to_val(), .Persistent, LIFETIME, LIFETIME)
+    soroban.Write.keep_instance_alive(LIFETIME, LIFETIME)
+}
+
+/// One escrow, still encoded: that is already the struct the caller of `get` wants.
+pub fn get(id: soroban.U64Val) -> soroban.Val needs { soroban.Read, soroban.Ints } fails { Error } {
+    // Every id below `next_id` was stored, and nothing removes escrows.
+    if !id.less_than(next_id()) { fail .NotFound }
+    soroban.Read.must_get(id.to_val(), .Persistent)
+}
+
+priv fn get_open(id: soroban.U64Val) -> Escrow
+    needs { soroban.Read, soroban.Structs, soroban.Ints } fails { Error } {
+    let e = Escrow.decode(get(id)?)
+    if e.state != IS_OPEN { fail .NotOpen }
+    e
+}
+
+/// Moves `amount` of the escrow's token.
+priv fn pay(from: soroban.Address, to: soroban.Address, amount: soroban.I128Val)
+    needs { soroban.Read, soroban.Calls } {
+    soroban.transfer(soroban.Address.decode(soroban.Read.must_get(TOKEN, .Instance)), from, to, amount)
+}
+
+pub fn open(
+    buyer: soroban.Address, seller: soroban.Address, amount: soroban.I128Val, deadline: soroban.U64Val,
+) -> soroban.U64Val
+    needs {
+        soroban.Read, soroban.Write, soroban.Auth, soroban.Events,
+        soroban.Ledger, soroban.Calls, soroban.Structs, soroban.Ints
+    } fails { Error } {
+    if !amount.is_positive() { fail .BadAmount }
+    if !soroban.Ledger.now().less_than(deadline) { fail .BadDeadline }
+    let _ = soroban.authorize(buyer)
+
+    let id = next_id()
+    soroban.Write.put(NEXT_ID, id.next().to_val(), .Instance)
+    save(id, Escrow { amount, buyer, deadline, seller, state: IS_OPEN })
+    pay(buyer, soroban.Calls.this(), amount)
+    soroban.Events.publish([OPEN, id.to_val()], amount.to_val())
+    id
+}
+
+pub fn release(id: soroban.U64Val)
+    needs {
+        soroban.Read, soroban.Write, soroban.Auth, soroban.Events,
+        soroban.Calls, soroban.Structs, soroban.Ints
+    } fails { Error } {
+    let e = get_open(id)?
+    let _ = soroban.authorize(e.buyer)
+    pay_out(id, e, true)
+}
+
+/// Needs no `Auth`: after the deadline anyone may send the buyer's tokens back.
+pub fn refund(id: soroban.U64Val)
+    needs {
+        soroban.Read, soroban.Write, soroban.Events,
+        soroban.Ledger, soroban.Calls, soroban.Structs, soroban.Ints
+    } fails { Error } {
+    let e = get_open(id)?
+    if soroban.Ledger.now().less_than(e.deadline) { fail .TooEarly }
+    pay_out(id, e, false)
+}
+
+pub fn resolve(id: soroban.U64Val, to_seller: bool)
+    needs {
+        soroban.Read, soroban.Write, soroban.Auth, soroban.Events,
+        soroban.Calls, soroban.Structs, soroban.Ints
+    } fails { Error } {
+    let e = get_open(id)?
+    let _ = soroban.authorize(soroban.Address.decode(soroban.Read.must_get(ARBITER, .Instance)))
+    pay_out(id, e, to_seller)
+}
+
+/// The caller has checked that `e` is open and that this payment is allowed. The new state is
+/// stored before the token runs, so nothing the token does can pay an escrow twice.
+priv fn pay_out(id: soroban.U64Val, e: Escrow, to_seller: bool)
+    needs { soroban.Read, soroban.Write, soroban.Events, soroban.Calls, soroban.Structs } {
+    let (to, state, event) =
+        if to_seller { (e.seller, SELLER_PAID, RELEASE) } else { (e.buyer, BUYER_REFUNDED, REFUND) }
+    save(id, Escrow { state, ..e })
+    pay(soroban.Calls.this(), to, e.amount)
+    soroban.Events.publish([event, id.to_val()], e.amount.to_val())
+}
