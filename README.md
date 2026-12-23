@@ -5,7 +5,7 @@ math (`specs/`). AI agents wrote the escrow and the math from the same specs, on
 rounds. They never saw the tests that judged them. The token was written beforehand, as their example.
 
 [Soro 1d7b383](https://github.com/tomerweller/sorolang/tree/1d7b3837d2c1a002d2a12e24428389f3194da441),
-[Blood 0.0.19](https://github.com/anomalyco/blood), soroban-sdk 30.1.0 on Rust 1.100.1.
+[Blood 0.0.19](https://github.com/anomalyco/blood) (then rerun on 0.0.20), soroban-sdk 30.1.0 on Rust 1.100.1.
 
 **This is an experiment. Don't deploy these contracts with real money.** Nothing here has been audited, and
 `bugs/` breaks the contracts on purpose. Claude wrote the contracts, the tests and this README.
@@ -97,8 +97,10 @@ CPU instructions per call, the lowest of each language's versions that passed:
 - Soro is ten days old, with one author, no release, no audit and no license for the project as a whole.
   [An open pull request](https://github.com/tomerweller/sorolang/pull/304) lists 25 security findings. It says 6 are Soro's own, none rated
   critical or high, and most of the rest came with the Rust projects it ported. Its fixes aren't in the version tested here.
-- Blood is MIT-licensed. It calls itself early pre-alpha, and says its ownership checker "still accepts some unsafe programs".
-  Version 0.0.20, which fixes memory-safety bugs in that checker, came out as this was finished and wasn't tested.
+- Blood is MIT-licensed. It calls itself early pre-alpha, and [says](https://github.com/anomalyco/blood/blob/v0.0.20/.github/SECURITY.md)
+  its ownership checker "still accepts some unsafe programs". Version 0.0.20, which fixes memory-safety bugs in that
+  checker, came out as this was finished. On it, the same planted bugs were stopped, CPU costs were identical and wasm
+  sizes were within 4 bytes. The agent runs, edit times and testnet fees are from 0.0.19, and so is the wasm in `build/`.
 
 ## Running it
 
@@ -121,7 +123,7 @@ These rebuild the contracts, so they need the languages too. Each takes a folder
 
 - Rust: `stellar` (Stellar CLI). `rust-toolchain.toml` fetches the compiler, clippy and the wasm target.
 - Soro: it has no release, so clone the commit above and run `cargo build --release --locked`. Rust 1.99 works; 1.93 doesn't.
-- Blood: `blood`, Binaryen (`wasm-opt`, `wasm-metadce`) and LLVM's `wasm-ld`. Set `SOROBAN_WASM_LD` if it isn't on PATH.
+- Blood: `blood` 0.0.20, which the `package.lock` files pin (for another version, run `blood pkg update` in each folder), Binaryen (`wasm-opt`, `wasm-metadce`) and LLVM's `wasm-ld`. Set `SOROBAN_WASM_LD` if it isn't on PATH.
 
 ## What's here
 
@@ -133,3 +135,9 @@ These rebuild the contracts, so they need the languages too. Each takes a folder
 - `soro-best/`, `blood-best/`: the contracts with rules written in, and on the stricter SDK.
 - `harness/`: the judge. The agents never saw it.
 - `build/`: the measured wasm, as `<contract>-<version>.wasm`. `build-rust.sh` says what each Rust version is; `soro2` and the like are round 2.
+
+## License
+
+[Apache-2.0](LICENSE), for everything written for this repo. The wasm in `build/` also contains compiled code from
+soroban-sdk (Apache-2.0) and Blood ([MIT](build/BLOOD-LICENSE.txt)). The `soro` files were built with Soro's compiler;
+Soro has no license for the project as a whole.
